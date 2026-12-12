@@ -11,10 +11,10 @@ from typing import Any
 
 import pytest
 
-from tests.helpers.downloads import FakeFFmpegRuns, FakeYouTube, read_movie
+from tests.helpers.downloads import FakeFFmpegRuns, FakeYouTube, read_movie, streaming_data_for
 from tests.helpers.fake_translator import FakeTranslator
 from tests.helpers.fake_transport import json_response
-from tests.helpers.youtube import VIDEO_ID, json3_payload
+from tests.helpers.youtube import VIDEO_ID, json3_payload, player_payload
 from utmax import Client, __version__
 from utmax.core.media.progressive import Track
 from utmax.errors import DownloadCancelled, InvalidOption, InvalidVideoId, TranscriptsDisabled
@@ -56,6 +56,33 @@ class LongCaptions(FakeYouTube):
 
     def send(self, request: HttpRequest) -> HttpResponse:
         if "lang=en&fmt=json3" in request.url:
+            return json_response(self.payload)
+        return super().send(request)
+
+
+class GeneratedCaptions(FakeYouTube):
+    """A fake YouTube whose only track is English and auto-generated: ``sentences`` sentences,
+    each said in two cues with a line without text between them, so merging the sentences
+    leaves one cue for each, enough for two batches."""
+
+    def __init__(self, sentences: int = 150, **options: Any) -> None:
+        super().__init__(**options)
+        tracks = (("en", "English (auto-generated)", True),)
+        self.player = player_payload(streaming_data=streaming_data_for(self.media), tracks=tracks)
+        events: list[dict[str, Any]] = []
+        for i in range(sentences):
+            start = i * 2000
+            said = [{"utf8": "Sentence"}, {"utf8": f" {i}", "tOffsetMs": 300}]
+            ended = [{"utf8": "ends"}, {"utf8": " here.", "tOffsetMs": 300}]
+            events.append({"tStartMs": start, "dDurationMs": 800, "segs": said})
+            events.append({"tStartMs": start + 800, "aAppend": 1, "segs": [{"utf8": "\n"}]})
+            events.append({"tStartMs": start + 900, "dDurationMs": 800, "segs": ended})
+        self.payload = {"wireMagic": "pb3", "events": events}
+
+    def send(self, request: HttpRequest) -> HttpResponse:
+        if "/youtubei/v1/player" in request.url:
+            return json_response(self.player)
+        if "kind=asr" in request.url:
             return json_response(self.payload)
         return super().send(request)
 
@@ -953,6 +980,32 @@ def test_the_subtitles_of_a_translation_that_is_half_done(
     assert (whole["complete"], whole["pending"]) == (True, False)
     assert [cue["text"] for cue in whole["cues"]] == [f"LINE {i}" for i in range(150)]
     assert whole["cues"] == cues_of(source, {i: f"LINE {i}" for i in range(150)})
+
+
+def test_the_half_done_lines_of_merged_sentences_have_the_times_of_the_whole_translation(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    desk = WorkDesk()
+    client = Client(transport=GeneratedCaptions(150))
+    board = board_for(boards, client, tmp_path, desk)
+    job = board.add(PLAYER)
+    source = client.fetch(VIDEO_ID)
+    assert source.is_generated
+    merged = source.merge_sentences()
+    assert len(merged.segments) == 150 < len(source.segments)
+
+    first = take(desk)
+    desk.answer(first.work_id, upper(first))
+    wait_until(lambda: board.subtitles(VIDEO_ID)["cues"])
+    half = board.subtitles(VIDEO_ID)["cues"]
+
+    second = take(desk)
+    desk.answer(second.work_id, upper(second))
+    assert wait_for(board, job["id"])["state"] == "done"
+    whole = board.subtitles(VIDEO_ID)["cues"]
+    assert whole == cues_of(merged, {i: f"SENTENCE {i} ENDS HERE." for i in range(150)})
+    assert 0 < len(half) < len(whole)
+    assert half == whole[: len(half)]
 
 
 def test_the_newest_translation_with_lines_is_answered(
