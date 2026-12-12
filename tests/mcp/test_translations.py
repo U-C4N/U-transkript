@@ -241,3 +241,42 @@ def test_a_translation_that_cannot_be_touched_is_logged(
     assert store.saved(VIDEO)[0].used_at == 1_000_000
     (record,) = caplog.records
     assert "read-only" in record.getMessage()
+
+
+def test_a_file_that_goes_away_while_the_folder_is_read_leaves_the_others(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = TranslationStore(tmp_path)
+    store.save(translation())
+    gone = store.save(translation(language="fr"))
+    assert gone is not None
+    scandir = os.scandir
+
+    class Gone:
+        """A directory entry whose file was removed after the folder was listed (on POSIX,
+        DirEntry.stat() asks the file system)."""
+
+        def __init__(self, entry: os.DirEntry[str]) -> None:
+            self.name, self.path = entry.name, entry.path
+
+        def is_file(self) -> bool:
+            return True
+
+        def stat(self) -> os.stat_result:
+            raise FileNotFoundError(self.path)
+
+    class Entries:
+        def __init__(self, path: Path) -> None:
+            self._entries = scandir(path)
+
+        def __enter__(self) -> list[object]:
+            entries = list(self._entries.__enter__())
+            return [Gone(entry) if entry.path == str(gone) else entry for entry in entries]
+
+        def __exit__(self, *details: object) -> None:
+            self._entries.__exit__(*details)
+
+    monkeypatch.setattr("utmax.mcp.translations.os.scandir", Entries)
+
+    assert [saved.language for saved in store.saved(VIDEO)] == ["tr"]
+    assert store.load(VIDEO, "tr") is not None

@@ -94,10 +94,16 @@ class TranslationStore:
             with os.scandir(self._folder) as entries:
                 for entry in entries:
                     named = _named(entry.name)
-                    if named is not None and named[0] == video_id and entry.is_file():
-                        found.append(Saved(named[2], Path(entry.path), entry.stat().st_mtime))
+                    if named is None or named[0] != video_id:
+                        continue
+                    try:
+                        if entry.is_file():
+                            found.append(Saved(named[2], Path(entry.path), entry.stat().st_mtime))
+                    except OSError:
+                        # The file went away while the folder was read.
+                        continue
         except OSError:
-            # A missing folder, or a file that went away while the folder was read.
+            # A missing folder.
             return []
         return sorted(found, key=lambda saved: (-saved.used_at, saved.language))
 
