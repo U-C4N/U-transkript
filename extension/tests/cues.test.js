@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { cueAt, normalizeCues } from "../lib/cues.js";
+import { cueAt, nextChange, normalizeCues } from "../lib/cues.js";
 
 const CUES = [
   { start: 1, end: 3, text: "one" },
@@ -92,4 +92,32 @@ test("normalizeCues does not change what it is given", () => {
   ];
   normalizeCues(raw);
   assert.equal(raw[0].text, "two");
+});
+
+test("nextChange is the next moment the cue to show changes", () => {
+  assert.equal(nextChange(CUES, 0), 1);
+  assert.equal(nextChange(CUES, 1), 3);
+  assert.equal(nextChange(CUES, 2.5), 3);
+  assert.equal(nextChange(CUES, 3), 4);
+  assert.equal(nextChange(CUES, 5), 6);
+  assert.equal(nextChange(CUES, 6), 8);
+  assert.equal(nextChange(CUES, 8), null);
+  assert.equal(nextChange(CUES, 100), null);
+});
+
+test("nextChange with overlapping cues takes the nearest start or end", () => {
+  const cues = [
+    { start: 0, end: 10, text: "long" },
+    { start: 2, end: 4, text: "short" },
+  ];
+  assert.equal(nextChange(cues, 1), 2);
+  assert.equal(nextChange(cues, 3), 4);
+  assert.equal(nextChange(cues, 5), 10);
+});
+
+test("nextChange with an empty list or a time that is not a number", () => {
+  assert.equal(nextChange([], 1), null);
+  assert.equal(nextChange(undefined, 1), null);
+  assert.equal(nextChange(CUES, Number.NaN), null);
+  assert.equal(nextChange(CUES, undefined), null);
 });

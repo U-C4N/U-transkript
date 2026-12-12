@@ -63,3 +63,25 @@ export function cueAt(cues, seconds) {
   }
   return null;
 }
+
+/**
+ * The first moment after `seconds` at which a cue starts or ends, or null when none does.
+ *
+ * Until then cueAt() gives the same text, so the overlay need not look before it.
+ */
+export function nextChange(cues, seconds) {
+  if (!Array.isArray(cues) || typeof seconds !== "number" || !Number.isFinite(seconds)) {
+    return null;
+  }
+  let next = null;
+  for (const cue of cues) {
+    if (cue.start > seconds) {
+      // The cues are sorted by start, and every later one starts and ends after this start.
+      return next === null ? cue.start : Math.min(next, cue.start);
+    }
+    if (cue.end > seconds && (next === null || cue.end < next)) {
+      next = cue.end;
+    }
+  }
+  return next;
+}

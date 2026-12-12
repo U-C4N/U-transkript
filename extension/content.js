@@ -29,13 +29,14 @@
   let modules;
   try {
     const load = (name) => import(chrome.runtime.getURL(`lib/${name}.js`));
-    const [overlay, keep, messages, choices] = await Promise.all([
+    const [overlay, keep, messages, choices, cues] = await Promise.all([
       load("overlay"),
       load("keep"),
       load("messages"),
       load("choices"),
+      load("cues"),
     ]);
-    modules = { overlay, keep, messages, choices };
+    modules = { overlay, keep, messages, choices, cues };
   } catch (error) {
     // The extension was reloaded or removed: this copy of the script stays quiet.
     console.debug("utmax: the subtitles on the player are off", error);
@@ -45,10 +46,14 @@
   const { KEPT_KEY, keepTranslation, normalizeKept, recallKept } = modules.keep;
   const { isRefresh, SUBTITLES } = modules.messages;
   const { normalizeChoices } = modules.choices;
+  const { nextChange } = modules.cues;
+  // Past the moment a cue starts or ends, so the video's time has passed it when we look.
+  const CHANGE_MARGIN_MS = 15;
 
   let alive = true;
   let enabled = true;
   let frame = 0;
+  let timer = 0;
   let element = null;
   let line = null;
   let observed = null;
@@ -123,7 +128,9 @@
       return false;
     }
     sendResponse({ ok: true });
-    navigated();
+    // A job was added: ask again, also for the video followed now.
+    follower.follow(watchVideoId(location.href));
+    wake();
     return false;
   }
 
@@ -156,17 +163,26 @@
     }
   }
 
+  /** Puts the line of this moment on the player; gives the milliseconds until it changes. */
   function update() {
     const pageVideoId = watchVideoId(location.href);
     if (pageVideoId !== follower.videoId) {
       // The URL changed without one of YouTube's navigation events.
       follower.follow(pageVideoId);
     }
+    if (follower.cues.length === 0) {
+      // Nothing to show for this video: leave YouTube's page alone.
+      element?.remove();
+      element = null;
+      line = null;
+      watch(null);
+      return null;
+    }
     const player = findPlayer();
     watch(player);
     if (!player) {
       element?.remove();
-      return false;
+      return null;
     }
     const video = player.querySelector("video.html5-main-video") ?? player.querySelector("video");
     const text = overlayText({
@@ -193,19 +209,30 @@
     if (element.style.getPropertyValue("--utmax-player-height") !== height) {
       element.style.setProperty("--utmax-player-height", height);
     }
-    // Follow the video frame by frame only while it plays something to show.
-    return Boolean(
-      pageVideoId && enabled && follower.cues.length > 0 && video && !video.paused,
-    );
+    // While the video plays something to show, look again when the line changes; the media
+    // events wake us for seeking, pausing and a new rate.
+    if (!pageVideoId || !enabled || !video || video.paused) {
+      return null;
+    }
+    const time = video.currentTime;
+    const next = nextChange(follower.cues, time);
+    if (next === null) {
+      return null;
+    }
+    const rate = video.playbackRate > 0 ? video.playbackRate : 1;
+    return ((next - time) * 1000) / rate;
   }
 
   function tick() {
     frame = 0;
+    clearTimeout(timer);
+    timer = 0;
     if (!alive) {
       return;
     }
-    if (update()) {
-      frame = requestAnimationFrame(tick);
+    const delay = update();
+    if (delay !== null) {
+      timer = setTimeout(wake, Math.max(delay, 0) + CHANGE_MARGIN_MS);
     }
   }
 
@@ -216,7 +243,11 @@
   }
 
   function navigated() {
-    follower.follow(watchVideoId(location.href));
+    const pageVideoId = watchVideoId(location.href);
+    // update() may have followed the new URL already; the same video is not asked twice.
+    if (pageVideoId !== follower.videoId) {
+      follower.follow(pageVideoId);
+    }
     wake();
   }
 
@@ -228,6 +259,8 @@
     follower.stop();
     cancelAnimationFrame(frame);
     frame = 0;
+    clearTimeout(timer);
+    timer = 0;
     classObserver.disconnect();
     sizeObserver.disconnect();
     document.removeEventListener("yt-navigate-finish", navigated);
