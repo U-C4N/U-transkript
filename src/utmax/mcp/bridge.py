@@ -28,6 +28,7 @@ import socketserver
 import sys
 import threading
 from collections.abc import Callable, Mapping
+from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Protocol
 from urllib.parse import unquote, urlsplit
@@ -91,6 +92,15 @@ def _error(message: str, suggestion: str) -> dict[str, Any]:
     return {"error": {"message": message, "suggestion": suggestion}}
 
 
+def _local_host(host: str, port: int) -> bool:
+    """Whether the ``Host`` header ``host`` names the bridge on ``port``; a browser leaves the
+    default port 80 out of it."""
+    names = {f"127.0.0.1:{port}", f"localhost:{port}"}
+    if port == 80:
+        names |= {"127.0.0.1", "localhost"}
+    return host.strip().lower() in names
+
+
 class _Server(ThreadingHTTPServer):
     """A threading HTTP server on 127.0.0.1 whose socket no other process can share."""
 
@@ -139,6 +149,14 @@ class _Handler(BaseHTTPRequestHandler):
     def do_DELETE(self) -> None:
         self._serve()
 
+    def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+        """A method without a handler goes through the refusal rules and gets a JSON 405 (or
+        403, 404); other errors of the request line are answered as by ``http.server``."""
+        if code == HTTPStatus.NOT_IMPLEMENTED:
+            self._serve()
+            return
+        super().send_error(code, message, explain)
+
     def do_OPTIONS(self) -> None:
         """A CORS preflight: allowed for extension origins only."""
         origin = self.headers.get("Origin")
@@ -155,9 +173,7 @@ class _Handler(BaseHTTPRequestHandler):
         self._send(204, None, origin=origin, headers=headers)
 
     def _local_host(self) -> bool:
-        host = self.headers.get("Host", "").strip().lower()
-        port = self.server.server_port
-        return host in (f"127.0.0.1:{port}", f"localhost:{port}")
+        return _local_host(self.headers.get("Host", ""), self.server.server_port)
 
     def _trusted(self) -> bool:
         origin = self.headers.get("Origin")
@@ -312,7 +328,8 @@ class _Handler(BaseHTTPRequestHandler):
         for key, value in (headers or {}).items():
             self.send_header(key, value)
         self.end_headers()
-        self.wfile.write(data)
+        if self.command != "HEAD":
+            self.wfile.write(data)
 
 
 class Bridge:

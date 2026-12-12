@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 
 from utmax.errors import InvalidOption, VideoUnavailable
-from utmax.mcp.bridge import HEADER, MAX_BODY, Board, Bridge
+from utmax.mcp.bridge import HEADER, MAX_BODY, Board, Bridge, _local_host
 
 EXTENSION_ORIGIN = "chrome-extension://abcdefghijklmnop"
 
@@ -310,7 +310,37 @@ def test_unknown_paths_and_methods(bridge: Bridge, board: StubBoard) -> None:
     assert call(bridge, "GET", "/v1/jobs/j1/cancel").status == 405
     assert call(bridge, "DELETE", "/v1/jobs").status == 405
     assert call(bridge, "PUT", "/v1/status", body=b"{}").status == 405
+    # Methods without a handler of their own follow the same rules and the error contract.
+    for method in ("PATCH", "HEAD", "BREW"):
+        answer = call(bridge, method, "/v1/status")
+        assert answer.status == 405
+        assert answer.headers["Content-Type"] == "application/json; charset=utf-8"
+        refused = call(bridge, method, "/v1/status", extension=False)
+        assert refused.status == 403
+        assert "Access-Control-Allow-Origin" not in refused.headers
+    patched = call(bridge, "PATCH", "/v1/status")
+    assert set(patched.json()["error"]) == {"message", "suggestion"}
+    assert call(bridge, "PATCH", "/v1/nothing").status == 404
     assert board.calls == []
+
+
+@pytest.mark.parametrize(
+    ("host", "port", "local"),
+    [
+        ("127.0.0.1:47813", 47813, True),
+        ("LOCALHOST:47813", 47813, True),
+        ("127.0.0.1", 47813, False),
+        ("127.0.0.1:80", 47813, False),
+        # A browser leaves the default port out of Host.
+        ("127.0.0.1", 80, True),
+        ("localhost", 80, True),
+        ("127.0.0.1:80", 80, True),
+        ("evil.example", 80, False),
+        ("", 80, False),
+    ],
+)
+def test_the_host_names_the_bridge(host: str, port: int, local: bool) -> None:
+    assert _local_host(host, port) is local
 
 
 def test_a_query_string_is_ignored(bridge: Bridge) -> None:
@@ -391,7 +421,10 @@ def test_close_stops_serving_and_start_works_again(board: StubBoard) -> None:
     assert call(served, "GET", "/v1/status").status == 200
     served.close()
     assert not served.serving
-    assert bind_error(first) is None  # nothing listens on the port any more
+    # Nothing listens on the port any more. (A plain bind is no proof: on Linux and macOS the
+    # closed connection's TIME_WAIT keeps such a bind out.)
+    with pytest.raises(ConnectionRefusedError):
+        socket.create_connection(("127.0.0.1", first), timeout=5).close()
     served.close()  # closing twice is harmless
     served.start()
     try:
