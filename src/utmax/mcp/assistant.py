@@ -10,7 +10,8 @@ never handles timing lines or whole subtitle files.
 Work is handed out in the order it arrived. Work that was handed out and is not answered is
 handed out again by the next :meth:`WorkDesk.take`; there is no timer. Cancelling a job ends its
 waiting ``generate_json`` with a :class:`~utmax.errors.TranslationError`, and its work is never
-handed out again.
+handed out again. A batch the assistant refuses ends the job's translation with a
+:class:`~utmax.errors.TranslationRefused`, and no later batch of the job reaches the desk.
 """
 
 from __future__ import annotations
@@ -51,6 +52,7 @@ LISTENING_GRACE, HANDED_OUT_WINDOW = 120.0, 600.0
 
 # How often a waiting generate_json looks at its job's cancel event.
 _CANCEL_POLL = 0.05
+_REFUSED_SUGGESTION = "Try again, or set UTMAX_TRANSLATOR so the server translates."
 
 
 class WorkGone(LookupError):
@@ -238,7 +240,7 @@ class WorkDesk:
                 f"The assistant could not translate {work.video_id}: {entry.refusal}",
                 provider=ASSISTANT,
                 video_id=work.video_id,
-                suggestion="Try again, or set UTMAX_TRANSLATOR so the server translates.",
+                suggestion=_REFUSED_SUGGESTION,
             )
         assert entry.answer is not None
         return entry.answer
@@ -324,6 +326,8 @@ class AssistantTranslator(Translator):
         self.on_items = on_items
         self.on_answered = on_answered
         self._done = 0
+        # The message of the batch the assistant refused; every later batch is refused with it.
+        self._refused: str | None = None
         self._lock = threading.Lock()
 
     @property
@@ -333,14 +337,26 @@ class AssistantTranslator(Translator):
     def generate_json(self, system: str, prompt: str, schema: Mapping[str, Any]) -> str:
         """Hand the batch ``prompt`` to the assistant and wait for its answer.
 
+        Once the assistant refused a batch, every later batch is refused at once and never
+        reaches the desk: the engine may already have started the next batch when the refusal
+        arrives, and that batch would wait on the desk for an answer that never comes.
+
         Raises:
             TranslationError: the job was cancelled while the batch waited.
-            TranslationRefused: the assistant said it cannot translate the batch.
+            TranslationRefused: the assistant said it cannot translate this batch or an earlier
+                one of the job.
         """
         request = json.loads(prompt)
         ids = tuple(int(item["id"]) for item in request["items"])
         with self._lock:
-            done = self._done
+            done, refused = self._done, self._refused
+        if refused is not None:
+            raise TranslationRefused(
+                refused,
+                provider=ASSISTANT,
+                video_id=self.video_id,
+                suggestion=_REFUSED_SUGGESTION,
+            )
         work = Work(
             work_id=uuid.uuid4().hex,
             job_id=self.job_id,
@@ -351,7 +367,12 @@ class AssistantTranslator(Translator):
             rules=system,
             request=request,
         )
-        raw = self.desk._submit(work, ids, self.cancel, self.on_taken)
+        try:
+            raw = self.desk._submit(work, ids, self.cancel, self.on_taken)
+        except TranslationRefused as error:
+            with self._lock:
+                self._refused = error.message
+            raise
         with self._lock:
             self._done += len(ids)
             done = self._done

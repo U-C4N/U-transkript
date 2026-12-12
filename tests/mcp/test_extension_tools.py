@@ -504,6 +504,37 @@ def test_deliver_error_fails_the_job_with_the_text(
     assert reason in done["error"]["message"]
 
 
+def test_a_refused_first_batch_fails_the_job_and_hands_out_none_of_its_later_batches(
+    extensions: list[Extension], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mcp_server, "NEXT_WAIT", 0.5)
+    server, extension = serve(extensions, Client(transport=LongCaptions(250)), tmp_path)
+    reason = "These lines are in a language I cannot read."
+
+    async def main() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+        async with MCPClient(server, raise_exceptions=True) as client:
+            job = await bridge(extension, "POST", "/v1/jobs", TRANSLATED)
+            work = output(await client.call_tool("extension_next", {"wait_seconds": 10}))["work"]
+            answer = output(
+                await client.call_tool(
+                    "extension_deliver", {"work_id": work["work_id"], "error": reason}
+                )
+            )
+            done = await wait_for_job(extension, job["id"])
+            later = output(await client.call_tool("extension_next", {"wait_seconds": 1}))
+            return work, answer, done, later
+
+    work, answer, done, later = anyio.run(main)
+
+    # 250 cues are three batches; the first one was refused.
+    assert [item["id"] for item in work["request"]["items"]] == list(range(100))
+    assert answer["work"] is None
+    assert done["state"] == "failed", done
+    assert reason in done["error"]["message"]
+    assert later["work"] is None
+    assert extension.desk.take(0.05) is None
+
+
 def test_unknown_work_is_a_tool_error_that_says_to_call_extension_next(
     extensions: list[Extension], tmp_path: Path
 ) -> None:

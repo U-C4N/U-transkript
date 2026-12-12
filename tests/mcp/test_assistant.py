@@ -383,6 +383,34 @@ def test_the_engine_translates_a_whole_transcript_through_the_desk() -> None:
     assert desk.take(0.05) is None
 
 
+def test_a_refused_batch_ends_the_translation_and_no_later_batch_is_handed_out() -> None:
+    desk = WorkDesk()
+    words = ("one", "two", "three", "four", "five")
+    source = make_transcript(
+        *(Segment(start=float(index), duration=1.0, text=word) for index, word in enumerate(words))
+    )
+    assistant = translator(desk, cues_total=len(words), batch_items=2)
+    with Client() as client:
+        call = Call(lambda: client.translate(source, "tr", model=assistant, resegment=False))
+        work = desk.take(1.0)
+        assert work is not None
+        assert [item["id"] for item in work.request["items"]] == [0, 1]
+
+        desk.fail(work.work_id, "the text is not a language I can read")
+        call.join()
+
+    assert isinstance(call.error, TranslationRefused)
+    assert "the text is not a language I can read" in call.error.message
+    assert desk.pending() == 0
+    assert desk.take(0.05) is None
+    # A later batch of the same translator is refused at once, without reaching the desk.
+    later = ask(assistant, "six", start=5)
+    later.join()
+    assert isinstance(later.error, TranslationRefused)
+    assert "the text is not a language I can read" in later.error.message
+    assert desk.take(0.05) is None
+
+
 def test_the_translator_is_named_assistant_and_asks_one_batch_at_a_time() -> None:
     assistant = translator(WorkDesk())
 
