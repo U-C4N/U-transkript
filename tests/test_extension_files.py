@@ -93,6 +93,16 @@ def test_the_package_file_makes_the_scripts_modules() -> None:
     assert _json("package.json") == {"private": True, "type": "module"}
 
 
+def test_the_extension_and_the_server_agree() -> None:
+    from utmax.mcp.config import DEFAULT_EXTENSION_PORT
+
+    bridge = (EXTENSION / "lib" / "bridge.js").read_text(encoding="utf-8")
+    choices = (EXTENSION / "lib" / "choices.js").read_text(encoding="utf-8")
+    assert re.findall(r"\bDEFAULT_PORT = (\d+)", bridge) == [str(DEFAULT_EXTENSION_PORT)]
+    assert re.findall(r"\bPROTOCOL = (\d+)", bridge) == ["1"]
+    assert re.findall(r"\bport: (\d+)", choices) == [str(DEFAULT_EXTENSION_PORT)]
+
+
 @pytest.mark.parametrize("lit", [True, False])
 @pytest.mark.parametrize("size", SIZES)
 def test_the_icons_are_what_the_script_draws(icons: ModuleType, lit: bool, size: int) -> None:

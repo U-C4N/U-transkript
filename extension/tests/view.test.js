@@ -1,0 +1,297 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+
+import { DEFAULTS } from "../lib/choices.js";
+import { COPY, viewModel } from "../lib/view.js";
+
+const ID = "dQw4w9WgXcQ";
+const OTHER = "jNQXAC9IVRw";
+const OFFLINE = { connected: false, status: null };
+const TRACK = { language_code: "en", language: "English", is_generated: false };
+const VIDEO = {
+  video: { video_id: ID, title: "Never Gonna Give You Up", channel: "Rick", duration_seconds: 213 },
+  tracks: [TRACK],
+};
+const SILENT = { ...VIDEO, tracks: [] };
+
+function job(overrides) {
+  return {
+    id: "j1",
+    video_id: ID,
+    title: "Never Gonna Give You Up",
+    output: "mp4",
+    subtitles: "original",
+    language: null,
+    state: "queued",
+    progress: null,
+    message: "queued",
+    path: null,
+    files: [],
+    skipped: false,
+    error: null,
+    created_at: "2026-12-12T10:00:00Z",
+    ...overrides,
+  };
+}
+
+function link({ jobs = [], protocol = 1, translation } = {}) {
+  return {
+    connected: true,
+    status: {
+      name: "utmax",
+      version: "0.3.0",
+      protocol,
+      download_dir: "C:/Downloads",
+      translation: translation ?? { mode: "assistant", model: null, assistant_listening: false },
+      jobs,
+    },
+  };
+}
+
+function view(overrides) {
+  return viewModel({
+    link: link(),
+    videoId: ID,
+    video: VIDEO,
+    videoError: null,
+    choices: DEFAULTS,
+    ...overrides,
+  });
+}
+
+function assertControlsOff(model) {
+  assert.equal(model.canChoose, false);
+  assert.equal(model.canOriginal, false);
+  assert.equal(model.canDownload, false);
+  assert.equal(model.canSubtitlesOnly, false);
+}
+
+test("the copy of the panel", () => {
+  assert.equal(COPY.connected, "connected");
+  assert.equal(COPY.notConnected, "not connected");
+  assert.equal(
+    COPY.notRunning,
+    "utmax-mcp is not running. Start your AI assistant (Claude Code, Codex or Claude Desktop) with the utmax MCP server.",
+  );
+  assert.equal(
+    COPY.updateExtension,
+    "This utmax-mcp is newer than the extension. Update the extension.",
+  );
+  assert.equal(COPY.updateServer, "This utmax-mcp is older than the extension. Update utmax-mcp.");
+  assert.equal(COPY.openVideo, "Open a YouTube video.");
+  assert.equal(COPY.translationServer("gemini=gemini-3.8-flash"), "Translation: server model gemini=gemini-3.8-flash");
+  assert.equal(COPY.translationListening, "Translation: assistant is listening");
+  assert.equal(
+    COPY.translationNotListening,
+    'Translation: assistant is not listening. Say "serve the utmax extension" to it.',
+  );
+  assert.deepEqual(COPY.states, {
+    queued: "Queued",
+    waiting_for_assistant: "Waiting for the assistant",
+    translating: "Translating",
+    downloading: "Downloading",
+    done: "Done",
+    failed: "Failed",
+    cancelled: "Cancelled",
+  });
+  assert.equal(COPY.already, "Already downloaded");
+  assert.equal(COPY.again, "Download again");
+});
+
+test("not connected: the bulb is off and nothing can be done", () => {
+  const model = view({ link: OFFLINE, video: null });
+  assert.equal(model.bulb, "off");
+  assert.equal(model.bulbLabel, COPY.notConnected);
+  assert.equal(model.notice, COPY.notRunning);
+  assertControlsOff(model);
+  assert.deepEqual(model.jobs, []);
+  assert.equal(model.translation, null);
+});
+
+test("connected: the bulb is lit and the video can be downloaded", () => {
+  const model = view();
+  assert.equal(model.bulb, "on");
+  assert.equal(model.bulbLabel, COPY.connected);
+  assert.equal(model.notice, null);
+  assert.equal(model.title, "Never Gonna Give You Up");
+  assert.equal(model.canChoose, true);
+  assert.equal(model.canOriginal, true);
+  assert.equal(model.canDownload, true);
+  assert.equal(model.canSubtitlesOnly, true);
+  assert.equal(model.subtitles, "original");
+});
+
+test("a newer server asks to update the extension", () => {
+  const model = view({ link: link({ protocol: 2, jobs: [job({ state: "downloading" })] }) });
+  assert.equal(model.bulb, "off");
+  assert.equal(model.bulbLabel, COPY.notConnected);
+  assert.equal(model.notice, COPY.updateExtension);
+  assertControlsOff(model);
+  assert.deepEqual(model.jobs, []);
+  assert.equal(model.translation, null);
+});
+
+test("an older server asks to update utmax-mcp", () => {
+  for (const protocol of [0, null, "1"]) {
+    const model = view({ link: link({ protocol }) });
+    assert.equal(model.bulb, "off");
+    assert.equal(model.notice, COPY.updateServer, String(protocol));
+    assertControlsOff(model);
+  }
+});
+
+test("without a video the controls are off but running jobs and the translation show", () => {
+  const running = job({ id: "j2", video_id: OTHER, state: "downloading", progress: 0.5 });
+  const finished = job({ id: "j3", video_id: OTHER, state: "done", path: "C:/a.mp4" });
+  const model = view({ link: link({ jobs: [running, finished] }), videoId: null, video: null });
+  assert.equal(model.bulb, "on");
+  assert.equal(model.notice, COPY.openVideo);
+  assert.equal(model.title, null);
+  assertControlsOff(model);
+  assert.deepEqual(
+    model.jobs.map((item) => item.id),
+    ["j2"],
+  );
+  assert.equal(model.translation, COPY.translationNotListening);
+});
+
+test("a video error is the notice and nothing can be downloaded", () => {
+  const videoError = { message: "Video unavailable.", suggestion: "Check the link." };
+  const model = view({ video: null, videoError });
+  assert.equal(model.bulb, "on");
+  assert.equal(model.notice, "Video unavailable. Check the link.");
+  assertControlsOff(model);
+  const bare = view({ video: null, videoError: { message: "Video unavailable.", suggestion: null } });
+  assert.equal(bare.notice, "Video unavailable.");
+});
+
+test("a video without subtitles allows only none", () => {
+  for (const subtitles of ["original", "translated"]) {
+    const model = view({ video: SILENT, choices: { ...DEFAULTS, subtitles } });
+    assert.equal(model.canOriginal, false);
+    assert.equal(model.subtitles, "none");
+    assert.equal(model.canDownload, true);
+    assert.equal(model.canSubtitlesOnly, false);
+  }
+});
+
+test("subtitles only needs a track and a choice other than none", () => {
+  assert.equal(view({ choices: { ...DEFAULTS, subtitles: "none" } }).canSubtitlesOnly, false);
+  assert.equal(view({ choices: { ...DEFAULTS, subtitles: "translated" } }).canSubtitlesOnly, true);
+});
+
+test("while the video loads only a download without subtitles is possible", () => {
+  const loading = view({ video: null });
+  assert.equal(loading.title, null);
+  assert.equal(loading.canChoose, true);
+  assert.equal(loading.canOriginal, false);
+  assert.equal(loading.subtitles, "original");
+  assert.equal(loading.canDownload, false);
+  assert.equal(loading.canSubtitlesOnly, false);
+  const none = view({ video: null, choices: { ...DEFAULTS, subtitles: "none" } });
+  assert.equal(none.canDownload, true);
+});
+
+test("the translation line names the server model", () => {
+  const translation = { mode: "server", model: "gemini=gemini-3.8-flash", assistant_listening: false };
+  const model = view({ link: link({ translation }) });
+  assert.equal(model.translation, "Translation: server model gemini=gemini-3.8-flash");
+});
+
+test("the translation line says whether the assistant listens", () => {
+  const listening = { mode: "assistant", model: null, assistant_listening: true };
+  assert.equal(view({ link: link({ translation: listening }) }).translation, COPY.translationListening);
+  assert.equal(view().translation, COPY.translationNotListening);
+});
+
+test("the jobs are the newest of this video and every other running job", () => {
+  const jobs = [
+    job({ id: "a", video_id: OTHER, state: "waiting_for_assistant" }),
+    job({ id: "b", video_id: ID, state: "done", path: "C:/new.mp4" }),
+    job({ id: "c", video_id: OTHER, state: "done" }),
+    job({ id: "d", video_id: ID, state: "translating", progress: 0.25 }),
+    job({ id: "e", video_id: ID, state: "failed" }),
+    job({ id: "f", video_id: OTHER, state: "queued" }),
+    job({ id: "g", video_id: OTHER, state: "cancelled" }),
+  ];
+  const model = view({ link: link({ jobs }) });
+  assert.deepEqual(
+    model.jobs.map((item) => item.id),
+    ["b", "a", "d", "f"],
+  );
+});
+
+test("a running job shows its state, progress, message and can be cancelled", () => {
+  const running = job({ state: "downloading", progress: 0.623, message: "downloading: 12.3 of 80.1 MB" });
+  const [item] = view({ link: link({ jobs: [running] }) }).jobs;
+  assert.deepEqual(item, {
+    id: "j1",
+    title: "Never Gonna Give You Up",
+    label: "Downloading",
+    percent: 62,
+    message: "downloading: 12.3 of 80.1 MB",
+    canCancel: true,
+    path: null,
+    error: null,
+    canRetry: false,
+  });
+  for (const state of ["queued", "waiting_for_assistant", "translating", "downloading"]) {
+    const [one] = view({ link: link({ jobs: [job({ state })] }) }).jobs;
+    assert.equal(one.canCancel, true, state);
+    assert.equal(one.label, COPY.states[state]);
+    assert.equal(one.percent, null);
+  }
+});
+
+test("a job without a title shows its video id", () => {
+  const [item] = view({ link: link({ jobs: [job({ title: null })] }) }).jobs;
+  assert.equal(item.title, ID);
+});
+
+test("a finished job shows its path", () => {
+  const done = job({ state: "done", progress: 1, path: "C:/Downloads/a.mp4", message: "done" });
+  const [item] = view({ link: link({ jobs: [done] }) }).jobs;
+  assert.equal(item.label, "Done");
+  assert.equal(item.percent, 100);
+  assert.equal(item.path, "C:/Downloads/a.mp4");
+  assert.equal(item.canCancel, false);
+  assert.equal(item.canRetry, false);
+  assert.equal(item.error, null);
+});
+
+test("a failed job shows its message and suggestion", () => {
+  const error = { message: "No transcript.", suggestion: "Pick another video." };
+  const [item] = view({ link: link({ jobs: [job({ state: "failed", error })] }) }).jobs;
+  assert.equal(item.label, "Failed");
+  assert.equal(item.error, "No transcript. Pick another video.");
+  assert.equal(item.canCancel, false);
+  assert.equal(item.path, null);
+  const [bare] = view({
+    link: link({ jobs: [job({ state: "failed", error: { message: "Boom.", suggestion: null } })] }),
+  }).jobs;
+  assert.equal(bare.error, "Boom.");
+});
+
+test("a cancelled job can do nothing more", () => {
+  const [item] = view({ link: link({ jobs: [job({ state: "cancelled" })] }) }).jobs;
+  assert.equal(item.label, "Cancelled");
+  assert.equal(item.canCancel, false);
+  assert.equal(item.canRetry, false);
+});
+
+test("a skipped job is already downloaded and can be downloaded again", () => {
+  const skipped = job({ state: "done", skipped: true, path: "C:/Downloads/a.mp4" });
+  const [item] = view({ link: link({ jobs: [skipped] }) }).jobs;
+  assert.equal(item.label, "Already downloaded");
+  assert.equal(item.canRetry, true);
+  assert.equal(item.path, "C:/Downloads/a.mp4");
+});
+
+test("a lost connection clears the jobs", () => {
+  const jobs = [job({ state: "downloading", progress: 0.5 })];
+  assert.equal(view({ link: link({ jobs }) }).jobs.length, 1);
+  const lost = view({ link: OFFLINE });
+  assert.deepEqual(lost.jobs, []);
+  assert.equal(lost.bulb, "off");
+  assert.equal(lost.translation, null);
+});
