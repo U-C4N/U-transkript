@@ -309,6 +309,86 @@ Uzbek `uz`, Vietnamese `vi`.
 The list is one JSON file in `extension/` (code, English name, own name) that the panel loads
 and a Python test checks.
 
+### 5.8 Translated subtitles on the player
+
+Added after the first build was tried by hand. The maintainer translated a video with
+"Subtitles only" and expected the translation on YouTube's player while watching; the first
+build only wrote it into files. "Adding translated subtitles to the video" meant the player
+too.
+
+**What the user sees.** A third button, "Show on video", next to "Download" and "Subtitles
+only". It translates the video's subtitles into the chosen language and shows them on
+YouTube's player, without writing a file. While the assistant translates, the lines that are
+translated already show, so the first lines appear after the first answered batch. A
+checkbox, "Show translated subtitles on the video" (on by default), hides and shows them. A
+translation made for a download or for "Subtitles only" shows on the player as well.
+
+**The server.**
+
+- A job's `output` may be `"player"`. It needs `subtitles: "translated"`. It makes no skip
+  check and writes no file: it ends `done` with the message `showing on the video` (or the
+  note of the job, such as that a track written by people was used), `path` null and `files`
+  empty.
+- A job that needs a translation first looks for another job on the board, of the same video
+  and language, that has its whole translation, and uses that one, with the note
+  `used the translation made earlier`. So "Show on video" after a download with the same
+  translation, or the other way round, asks the assistant nothing.
+- While the assistant translates a job, the job keeps the lines answered so far.
+- `GET /v1/videos/{video_id}/subtitles` answers what the player shows:
+
+  ```json
+  {"video_id": "aqz-KE-bpKQ", "job_id": "c585…", "language": "en",
+   "complete": false, "pending": true,
+   "cues": [{"start": 0.079, "end": 2.559, "text": "Hello, and welcome back."}]}
+  ```
+
+  It looks at the jobs of that video with `subtitles: "translated"` that did not fail and
+  were not cancelled, newest first, and answers from the first one that has lines: its whole
+  translation (`complete: true`) or the lines translated so far. `cues` are in order of
+  `start`, in seconds, and lines without text are left out. `pending` is true while any such
+  job of the video is unfinished and its translation is not whole yet: the extension asks
+  again. With no such job, or none with lines, `job_id` and `language` are null and `cues` is
+  empty. A video ID that is not valid answers 400, as `GET /v1/videos/{video_id}` does.
+  The protocol number stays 1: an older server answers 404 for the route, which the
+  extension takes as "no subtitles".
+
+**The extension.**
+
+- The manifest gains a content script for `https://www.youtube.com/*` (`content.js` and
+  `content.css`, at `document_idle`) and `web_accessible_resources`, matched to the same
+  origin, for the modules of `extension/lib/` that the script imports. No entry joins
+  `permissions`; Chrome asks for "read and change your data on www.youtube.com" when the
+  extension is reloaded.
+- The content script never talks to the bridge, which refuses web origins: it asks the
+  service worker with `chrome.runtime.sendMessage`, and the worker asks the bridge with the
+  port of the choices and answers with the subtitles, or that it has none.
+- It asks on a watch page after the page loads and after each of YouTube's own navigations,
+  when the panel tells it that a job was added, and every 2 seconds while the last answer
+  said `pending`. It does not poll otherwise.
+- The overlay is an element inside YouTube's player element, so it also shows in theatre and
+  full-screen mode: bottom centre, above the controls, light text on a translucent dark box,
+  sized with the player, never catching clicks. It shows the cue at the video's current
+  time, follows seeking and the playback rate, and is hidden while an ad plays, while the
+  checkbox is off, and on pages that are not watch pages. Text from the server is set as
+  text, never as HTML.
+- Whole translations are kept in `chrome.storage.local`, for the 10 videos shown last, so a
+  video's translation shows again while `utmax-mcp` is not running. An answer of the server
+  with lines replaces what is kept.
+- The choices gain `overlay` (true by default), which the checkbox sets.
+- "Show on video" is enabled when the video has subtitles and "Translate to" is chosen. It
+  posts `{video, output: "player", subtitles: "translated", language}`, turns the checkbox
+  on and tells the tab's content script. A done `player` job reads "Showing on the video"
+  and has no path.
+
+**Testing.** The server as the other jobs and routes, including the lines of a translation
+that is half done. In Node: finding the cue at a time, the bridge client's new call, the
+choices and what the panel shows. The content script is syntax-checked, and a Python test
+checks that the files the manifest names exist. YouTube's page is tried by hand; the
+checklist gains those checks.
+
+**Risk.** YouTube can change its page. The script finds the player by `#movie_player`, then
+by `.html5-video-player`, and does nothing when neither is there.
+
 ## 6. Repository, documentation, release
 
 - The work happens on the local branch `m14-chrome-extension`. Nothing is pushed or merged
@@ -355,8 +435,9 @@ and a Python test checks.
 
 Waking the assistant without it listening (Claude Code channels, or `claude -p` as a
 translator); YouTube's own machine translation (`youtube_translation`) as an instant choice
-when no assistant listens; subtitles on the YouTube player; downloading while the translation is written; a
-quality picker; pinning the extension's ID; a zip of the extension in GitHub releases; Firefox.
+when no assistant listens; downloading while the translation is written; a quality picker;
+styling the subtitles on the player (size, place, colours); pinning the extension's ID; a zip
+of the extension in GitHub releases; Firefox.
 
 ## 10. Calls made by the designer
 
@@ -373,6 +454,10 @@ were made while writing the design and are his to overturn:
   a whole subtitle file (found by the builder check: a long video's file does not fit into
   one tool call).
 - Any Chrome extension's origin is accepted; web origins are refused.
+- Section 5.8, after the maintainer said the translation must show on the player: "Show on
+  video" is its own button and writes no file; every translation of the video shows on the
+  player, the newest first; half-done translations show; the 10 videos shown last are kept
+  in the browser; a translation that is on the board is used again.
 
 ## 11. Left to the builder
 

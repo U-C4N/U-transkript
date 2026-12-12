@@ -506,3 +506,52 @@ Content:
 - [ ] `node --test "extension/tests/*.test.js"` passes.
 - [ ] A fresh reviewer reads the branch against the spec and this plan; every finding is fixed or answered.
 - [ ] A smoke test with real sockets: start `python -m utmax.mcp` with `UTMAX_EXTENSION_PORT` on a free port, and read `/v1/status` through `extension/lib/bridge.js` in Node.
+
+---
+
+## Addendum: translated subtitles on the player (spec section 5.8)
+
+Added after Tasks 1 to 10 were built and tried by hand. Tasks 11 and 12 touch disjoint files
+and run at the same time; the JSON of spec section 5.8 is the contract between them.
+
+### Task 11: Subtitles for the player, on the server
+
+**Files:**
+- Modify: `src/utmax/mcp/jobs.py`, `src/utmax/mcp/assistant.py`, `src/utmax/mcp/bridge.py`
+- Test: `tests/mcp/test_jobs.py`, `tests/mcp/test_assistant.py`, `tests/mcp/test_bridge.py`, and `tests/mcp/test_extension_tools.py` where the end-to-end test gains the route
+
+**Interfaces:**
+- Produces: `Output` with `"player"`; `JobBoard.subtitles(video: str) -> dict[str, Any]` (the answer of spec 5.8; raises as `JobBoard.video` does for a video ID that is not valid); `Board.subtitles` in the bridge's protocol; the route `GET /v1/videos/{video_id}/subtitles`.
+- `AssistantTranslator` gains a keyword `on_items: Callable[[Mapping[int, str]], None] | None = None`, called with the ids and texts of each answered batch before `on_answered`. `on_answered` keeps its meaning.
+
+**Tests, each failing first:**
+- a `player` job with a fake translator ends `done` with `showing on the video`, `path` null, `files` empty, and nothing is written into the download folder;
+- `player` with `subtitles` other than `"translated"` is refused with `InvalidOption`;
+- a second job of the same video and language (another output) ends with `used the translation made earlier` and the translator was called once;
+- `subtitles()` of a video with no job: nulls, `cues` empty, `pending` false; with a finished translation: `complete` true, every line with `start < end` in order; with a failed or cancelled job only: as with no job;
+- half done through the desk: after one answered batch of two, `subtitles()` has exactly that batch's lines with the cue times of the transcript that is translated, `complete` false and `pending` true; after the second, `complete` true and `pending` false;
+- two translations of one video: the newest with lines is answered; `pending` is true while a newer one has no line yet;
+- the bridge: the route answers the board's JSON, refuses what the other routes refuse, 400 for a video ID that is not valid, 405 for POST.
+
+### Task 12: Subtitles on the player, in the extension
+
+**Files:**
+- Create: `extension/content.js`, `extension/content.css`, `extension/lib/cues.js`, `extension/tests/cues.test.js`
+- Modify: `extension/manifest.json`, `extension/background.js`, `extension/popup.html`, `extension/popup.js`, `extension/popup.css`, `extension/lib/bridge.js`, `extension/lib/choices.js`, `extension/lib/view.js`, their tests in `extension/tests/`, `tests/test_extension_files.py`, `README.md`, `CHANGELOG.md`, `docs/extension-checklist.md`
+
+**Interfaces:**
+- `lib/cues.js`: `normalizeCues(raw) -> [{start, end, text}]` (keeps well-formed cues, sorted by `start`); `cueAt(cues, seconds) -> string | null` (the text of the cue that started last among those covering `seconds`).
+- `lib/bridge.js`: `subtitles(videoId)` on the bridge object: the answer of spec 5.8; `null` for 404.
+- `lib/choices.js`: `overlay`, true unless stored as `false`.
+- `lib/view.js`: `COPY.showOnVideo = "Show on video"`, `COPY.overlay = "Show translated subtitles on the video"`, `COPY.showing = "Showing on the video"`; the view model gains `canShowOnVideo`; a done `player` job has the label `COPY.showing` and no path.
+- Messages: the content script sends `{type: "utmax:subtitles", videoId}` to the service worker, which answers `{ok: true, subtitles}` or `{ok: false}`; the panel sends `{type: "utmax:refresh"}` to the tab.
+- Element ids: `show-on-video`, `overlay` in the panel; `utmax-subtitles` on the player.
+
+**Tests:** `cueAt` before, between, inside and after cues, at a boundary, with overlapping cues and an empty list; `normalizeCues` with entries that are not cues; `subtitles()` with a fake `fetch` (the path, 404, a failure); the choices; the view model (`canShowOnVideo` in each state of the panel, the `player` job); the syntax test covers `content.js` as a classic script; the Python test checks the manifest (`permissions` unchanged, the content script's match, that every file the manifest names exists).
+
+### Task 13: Review and gates
+
+- [ ] A fresh reviewer reads Tasks 11 and 12 against spec 5.8, with the contract between `bridge.py` and `bridge.js`, and what a content script may do on YouTube's page.
+- [ ] Every gate of Task 10 passes.
+- [ ] A live check: a `player` job through a real `utmax-mcp`, the lines after the first batch and at the end from `GET /v1/videos/{id}/subtitles`.
+- [ ] By hand in Chrome: the checklist's new lines.
