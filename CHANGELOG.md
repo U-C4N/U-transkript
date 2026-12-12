@@ -34,7 +34,8 @@ or translated subtitles, through the MCP server your assistant already runs.
     survives a restart of the assistant. The panel lists the saved translations of the tab's
     video under "Saved translations", one button per language with the one showing marked,
     and a click shows that translation on the player at once, without translating. A video
-    opened again shows the translation that showed last, and deleting a file forgets it;
+    opened again shows the translation that showed last, and deleting a file forgets it once
+    the assistant restarts;
   - plain JavaScript with no packages and no build step; it does no work itself and stores no
     keys.
 - A bridge in `utmax-mcp` for the extension: a small HTTP server on `127.0.0.1:47813` that

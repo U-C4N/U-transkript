@@ -4,7 +4,8 @@ Every translation a translator makes is saved in the folder ``translations`` ins
 folder, named like the other subtitle files: ``{title} [{video_id}].{language}.srt``, or
 ``{video_id}.{language}.srt`` when nothing of the title is left for a file name. There is one
 file for each video and language, and the file modified last is the translation used last.
-Deleting a file forgets the translation. The store reads file names to list the translations,
+Deleting a file forgets the translation once the server restarts (the job board keeps the
+translations it made or used until then). The store reads file names to list the translations,
 and reads a file again only when it changed. It logs to ``utmax.mcp.translations``.
 """
 

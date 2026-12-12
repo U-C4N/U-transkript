@@ -253,7 +253,8 @@ under "Saved translations", one button per language, such as "Turkish (Türkçe)
 that shows on the player marked; hover over a button to see its file. A click shows that
 translation on the player at once: nothing is translated, so the assistant need not be
 listening. A video you open again shows the translation that showed last. Delete a file to
-forget its translation. An older `utmax-mcp` saves nothing, and the panel lists nothing.
+forget its translation once the assistant restarts; until then the running server still
+remembers it. An older `utmax-mcp` saves nothing, and the panel lists nothing.
 
 A translation is made once per video and language: a job that needs one uses the whole
 translation an earlier job of the same video and language made ("used the translation made
