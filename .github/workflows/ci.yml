@@ -94,6 +94,22 @@ jobs:
           names = zipfile.ZipFile(glob.glob('dist/*.whl')[0]).namelist();
           bad = [n for n in names if not n.startswith(('utmax/', 'u_transcript_max-'))];
           assert not bad, bad"
+      - name: The sdist contains the extension, which its tests read
+        run: >-
+          uv run --no-project python -c "import glob, tarfile;
+          names = tarfile.open(glob.glob('dist/*.tar.gz')[0]).getnames();
+          assert any(n.endswith('/extension/manifest.json') for n in names), names"
+
+  extension:
+    name: browser extension
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The runner's own Node: the extension has no packages and no build step.
+      - run: node --version
+      - run: node --test extension/tests/*.test.js
 
   ffmpeg:
     name: muxer vs ffmpeg

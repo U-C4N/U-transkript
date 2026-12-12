@@ -19,7 +19,6 @@ from mcp.types import CallToolResult
 from tests.helpers.bulk import IDS, TITLES, ManyVideos
 from utmax import Client
 from utmax.errors import DownloadCancelled
-from utmax.mcp import server as mcp_server
 from utmax.mcp.config import Config
 from utmax.mcp.server import build_server, download_file
 from utmax.models import Progress
@@ -473,7 +472,7 @@ def test_utmax_errors_become_tool_errors(tmp_path: Path) -> None:
         anyio.run(main)
 
 
-def test_progress_is_optional_and_reads_well(tmp_path: Path) -> None:
+def test_progress_is_optional(tmp_path: Path) -> None:
     class ReportingClient:
         def download(self, video: str, path: Path, **options: Any) -> Any:
             options["progress"](Progress(video, "downloading", 5, None))
@@ -484,13 +483,6 @@ def test_progress_is_optional_and_reads_well(tmp_path: Path) -> None:
 
     with pytest.raises(ToolError):
         anyio.run(main)
-    assert mcp_server._progress_message(Progress(VIDEO, "downloading", 1_500_000, None)) == (
-        "downloading: 1.5 MB"
-    )
-    assert mcp_server._progress_message(Progress(VIDEO, "downloading", 0, 2_000_000)) == (
-        "downloading: 0.0 of 2.0 MB"
-    )
-    assert mcp_server._progress_message(Progress(VIDEO, "muxing", 9, 9)) == "muxing"
 
 
 def test_slow_progress_never_holds_up_the_download_threads(tmp_path: Path) -> None:

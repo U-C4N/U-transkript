@@ -4,6 +4,63 @@ All notable changes to u-transcript max are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [PEP 440](https://peps.python.org/pep-0440/).
 
+## 0.3.0 — not yet released
+
+A Chrome extension: one click on a YouTube page downloads the video or its audio, with its own
+or translated subtitles, through the MCP server your assistant already runs.
+
+### Added
+
+- A Chrome extension in `extension/`, loaded with "Load unpacked" (it is not in the Chrome Web
+  Store, which does not accept YouTube downloaders):
+  - its panel downloads the video in the current tab as `.mp4` or `.mp3` in the highest
+    quality, with no subtitles, the video's own, or subtitles translated into English or one
+    of 60 more languages;
+  - a light bulb shows whether it is connected to `utmax-mcp`, and the panel shows the
+    progress and result of every job, also after it was closed;
+  - a file that is already there ends the job at once, with "Download again" next to it;
+  - a translated `.mp4` keeps the original track too, with the translation on by default;
+  - "Show on video" translates the subtitles and shows them on YouTube's player, without
+    writing a file, also in theatre and full-screen mode. While the assistant translates, the
+    lines translated already show. A translation made for a download or for "Subtitles only"
+    shows there too, the checkbox "Show translated subtitles on the video" hides and shows
+    them, and the whole translations of the last 10 videos are kept in the browser, so they
+    show again while `utmax-mcp` is not running. For this the extension reads
+    www.youtube.com, which Chrome asks for when it is reloaded. Lines show on watch pages, not
+    on Shorts. The panel asks for a YouTube tab that was open before the extension was loaded
+    to be reloaded, and says when the running `utmax-mcp` is older than the extension;
+  - every translation that is made is saved as `{title} [{video_id}].{language}.srt` in the
+    folder `translations` inside the download folder, one file per video and language, so it
+    survives a restart of the assistant. The panel lists the saved translations of the tab's
+    video under "Saved translations", one button per language with the one showing marked,
+    and a click shows that translation on the player at once, without translating. A video
+    opened again shows the translation that showed last, and deleting a file forgets it once
+    the assistant restarts;
+  - plain JavaScript with no packages and no build step; it does no work itself and stores no
+    keys.
+- A bridge in `utmax-mcp` for the extension: a small HTTP server on `127.0.0.1:47813` that
+  serves only browser extensions and refuses web pages. It starts and stops with the server.
+  When a second session starts, the first one keeps the port and the second takes it over
+  when the first ends.
+  - `UTMAX_EXTENSION=0` turns it off, and the server opens no port;
+  - `UTMAX_EXTENSION_PORT` moves it to another port;
+  - a job's `output` may be `"player"`: it translates and writes no file, and
+    `GET /v1/videos/{video_id}/subtitles` answers the translated lines to show on the player,
+    also those of a translation that is half done;
+  - a job that needs a translation uses the whole translation an earlier job of the same video
+    and language made ("used the translation made earlier"), or else the saved one ("used the
+    saved translation"), and asks the assistant nothing: a language that is saved is not
+    translated again, also after a restart;
+  - `GET /v1/videos/{video_id}/translations` lists the saved translations of a video, the one
+    used last first, and the language that shows on the player; when no job of the video has
+    lines, `GET /v1/videos/{video_id}/subtitles` answers the saved translation used last.
+- Two MCP tools, `extension_next` and `extension_deliver`, through which the assistant
+  translates for the extension without an API key. Say *serve the utmax extension* to it: it
+  waits for work, translates each batch of lines with the library's own engine and answers it.
+  With `UTMAX_TRANSLATOR` set, the server translates for the extension by itself instead. A
+  track written by people in the target language is used without translating, and so is the
+  video's own track when it is in the target language already, even auto-generated.
+
 ## 0.2.0 — not yet released
 
 The first beta: the newest AI models and Grok, translation inside the MCP server, quality

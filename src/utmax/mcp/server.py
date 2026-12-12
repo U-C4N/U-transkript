@@ -7,11 +7,16 @@ the server calls no AI provider: the assistant that uses it translates transcrip
 With ``UTMAX_TRANSLATOR`` set (see :mod:`utmax.mcp.config`), ``download`` and
 ``save_subtitles`` also translate on the server through :func:`utmax.translate`, which is
 faster for long videos.
+
+The server also serves the utmax browser extension: while a session runs, the bridge
+(:mod:`utmax.mcp.bridge`) listens on ``127.0.0.1`` and the job board (:mod:`utmax.mcp.jobs`)
+runs the extension's downloads. The assistant translates for those jobs through two more
+tools, ``extension_next`` and ``extension_deliver``, batch by batch
+(:mod:`utmax.mcp.assistant`); with ``UTMAX_TRANSLATOR`` set the server translates instead.
 """
 
 from __future__ import annotations
 
-import glob
 import inspect
 import io
 import logging
@@ -19,9 +24,10 @@ import queue
 import sys
 import threading
 from collections import OrderedDict
-from collections.abc import Callable, Coroutine, Hashable, Iterator, Sequence
+from collections.abc import AsyncIterator, Callable, Coroutine, Hashable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Annotated, Any, Generic, Literal, TypeVar
 
@@ -34,11 +40,20 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from utmax import Client, Translator, __version__
-from utmax.core.filenames import default_filename, safe_name
 from utmax.core.ids import parse_video_id
 from utmax.core.streams import file_types, pick_video
 from utmax.errors import InvalidOption, ProviderAuthError, ProviderNotInstalled, UTMaxError
+from utmax.mcp.assistant import Work, WorkDesk, WorkGone
+from utmax.mcp.bridge import Bridge
 from utmax.mcp.config import Config
+from utmax.mcp.files import (
+    FOLDER_SUGGESTION,
+    Counter,
+    existing_download,
+    progress_message,
+    write_subtitles,
+)
+from utmax.mcp.jobs import JobBoard, ServerTranslate
 from utmax.models import (
     CollectionKind,
     Container,
@@ -46,15 +61,21 @@ from utmax.models import (
     FormatList,
     FormatName,
     Progress,
-    ProgressPhase,
     Quality,
     SubtitleMode,
     Transcript,
     VideoInfo,
 )
+from utmax.providers import InvalidResponse
 
 __all__ = [
+    "DEFAULT_WAIT",
+    "EXTENSION_INSTRUCTIONS",
+    "EXTENSION_SERVER_INSTRUCTIONS",
+    "HEARTBEAT",
+    "NEXT_WAIT",
     "DownloadOut",
+    "Extension",
     "FormatsOut",
     "ResolutionOut",
     "SavedOut",
@@ -65,6 +86,10 @@ __all__ = [
     "VideoEntryOut",
     "VideoOut",
     "VideosOut",
+    "WorkItem",
+    "WorkModel",
+    "WorkOut",
+    "build_extension",
     "build_server",
     "download_file",
     "formats_out",
@@ -103,15 +128,39 @@ INSTRUCTIONS = (
 )
 
 
+EXTENSION_INSTRUCTIONS = (
+    "The utmax browser extension sends its translation work to you. When the user asks you to "
+    "serve (or listen to) the utmax extension, call extension_next. When it returns work, "
+    "translate the text of every item in work.request into its target_language as work.rules "
+    "say, and answer with extension_deliver(work_id, items): one {id, text} per item, with the "
+    "same ids in the same order. extension_deliver returns the next work; when it returns none, "
+    "call extension_next again. When a call fails with a timeout, call it again with a smaller "
+    "wait_seconds. Go on until the user tells you to stop, without reporting after every batch."
+)
+EXTENSION_SERVER_INSTRUCTIONS = (
+    "This server also translates for the utmax browser extension by itself, so you do not need "
+    "extension_next or extension_deliver."
+)
+
+# Seconds between the progress notifications of a waiting extension_next.
+HEARTBEAT = 15.0
+# Seconds extension_deliver waits for the next batch after an answer.
+NEXT_WAIT = 3.0
+# Seconds extension_next waits for work by default, and at most.
+DEFAULT_WAIT = 1500
+_MAX_WAIT = 3600
+
+
 def instructions(translator: str | None = None) -> str:
-    """The server's instructions; with a ``translator``, they let the server translate."""
+    """The server's instructions; with a ``translator``, they let the server translate, also
+    for the browser extension."""
     if translator is None:
-        return INSTRUCTIONS
+        return f"{INSTRUCTIONS} {EXTENSION_INSTRUCTIONS}"
     return (
         f"{INSTRUCTIONS} This server translates subtitles itself with {translator}, faster than "
         "you can: when the user wants subtitles in another language, pass translate_to "
         "(language codes for download, one code for save_subtitles) instead of translating "
-        "them yourself."
+        f"them yourself. {EXTENSION_SERVER_INSTRUCTIONS}"
     )
 
 
@@ -365,9 +414,144 @@ class DownloadOut(BaseModel):
     skipped: bool = Field(description="True when the file was already in the download folder.")
 
 
-def build_server(client: Client | None = None, config: Config | None = None) -> MCPServer:
-    """The MCP server with utmax's six tools, using ``client`` (by default one built from
-    ``config``) and ``config`` (by default read from the environment)."""
+WaitArg = Annotated[
+    int,
+    Field(
+        ge=1,
+        le=_MAX_WAIT,
+        description=(
+            "The most seconds to wait for work; after a timeout of your client, call again "
+            "with less."
+        ),
+    ),
+]
+WorkIdArg = Annotated[str, Field(description="The work_id of the work you answer.")]
+
+
+class WorkItem(BaseModel):
+    id: int = Field(description="The id of the request item this text translates.")
+    text: str = Field(description="The translated text of that item.")
+
+
+ItemsArg = Annotated[
+    list[WorkItem] | None,
+    Field(
+        description=(
+            "The translation: one {id, text} per item of work.request.items, with the same ids "
+            "in the same order."
+        )
+    ),
+]
+ErrorArg = Annotated[
+    str | None,
+    Field(description="Instead of items: why you cannot translate this work; it fails the job."),
+]
+
+
+class WorkModel(BaseModel):
+    work_id: str
+    job_id: str
+    video_id: str
+    title: str
+    cues_done: int = Field(description="Cues of the job translated before this work.")
+    cues_total: int = Field(description="Cues of the whole job.")
+    rules: str = Field(description="How to translate: the rules every translator of utmax gets.")
+    request: dict[str, Any] = Field(
+        description=(
+            "source_language, target_language, instructions, context_before and context_after "
+            "(lines for context only), and items: the {id, text} to translate."
+        )
+    )
+
+
+class WorkOut(BaseModel):
+    work: WorkModel | None = Field(description="The work to translate, or null when none came.")
+    pending: int = Field(description="How many jobs wait for you after this work.")
+    note: str | None = None
+
+
+@dataclass(eq=False)
+class Extension:
+    """What serves the browser extension: the desk of translation work, the job board and the
+    bridge, which is ``None`` when the extension is turned off (``UTMAX_EXTENSION=0``).
+
+    The server starts it when its first session begins and closes it when its last one ends.
+    Without a bridge both do nothing, so the server behaves as before for users without the
+    extension.
+    """
+
+    desk: WorkDesk
+    board: JobBoard
+    bridge: Bridge | None
+    _sessions: int = field(default=0, init=False, repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+
+    def start(self) -> None:
+        """Open the desk, start the job board's threads, then the bridge (a taken port is
+        retried)."""
+        if self.bridge is None:
+            return
+        self.desk.open()
+        self.board.start()
+        self.bridge.start()
+
+    def close(self) -> None:
+        """Stop the bridge, end the waiting ``extension_next`` calls, then cancel the jobs that
+        are not finished and stop the threads; blocks for a moment. ``start`` works again
+        afterwards."""
+        if self.bridge is not None:
+            self.bridge.close()
+        self.desk.close()
+        self.board.close()
+
+    def _enter(self) -> None:
+        """A session begins: the first one starts the extension."""
+        with self._lock:
+            self._sessions += 1
+            if self._sessions == 1:
+                self.start()
+
+    def _leave(self) -> None:
+        """A session ends: the last one closes the extension."""
+        with self._lock:
+            self._sessions -= 1
+            if self._sessions == 0:
+                self.close()
+
+
+def build_extension(
+    client: Client, config: Config, translator: Callable[[], Translator] | None = None
+) -> Extension:
+    """What serves the browser extension for ``config``: a bridge on
+    ``config.extension_port`` unless it is ``None``, and, with ``config.translator`` set, jobs
+    that the server translates with ``translator`` (by default made from ``config``)."""
+    desk = WorkDesk()
+    server_translate: ServerTranslate | None = None
+    if config.translator is not None:
+        model = translator or _ServerTranslator(client, config.translator, config.translator_effort)
+
+        def server_translate(source: Transcript, language: str) -> Transcript:
+            return translate_on_server(client, model, source, [language])[0]
+
+    board = JobBoard(
+        client,
+        config.download_dir,
+        desk,
+        translator_name=config.translator,
+        server_translate=server_translate,
+    )
+    bridge = None if config.extension_port is None else Bridge(board, config.extension_port)
+    return Extension(desk, board, bridge)
+
+
+def build_server(
+    client: Client | None = None,
+    config: Config | None = None,
+    extension: Extension | None = None,
+) -> MCPServer:
+    """The MCP server with utmax's eight tools, using ``client`` (by default one built from
+    ``config``), ``config`` (by default read from the environment) and ``extension`` (by
+    default built from both), which starts and stops with each session."""
     settings = config if config is not None else Config.from_env()
     youtube = client if client is not None else Client(proxy=settings.proxy)
     reader = _Reader(youtube)
@@ -376,12 +560,25 @@ def build_server(client: Client | None = None, config: Config | None = None) -> 
         if settings.translator is None
         else _ServerTranslator(youtube, settings.translator, settings.translator_effort)
     )
+    served = extension if extension is not None else build_extension(youtube, settings, translator)
+
+    @asynccontextmanager
+    async def lifespan(_: MCPServer[None]) -> AsyncIterator[None]:
+        served._enter()
+        try:
+            yield
+        finally:
+            # Closing joins threads: off the event loop, and even when the session is cancelled.
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(served._leave)
+
     server = MCPServer(
         "utmax",
         title="u-transcript max",
         instructions=instructions(settings.translator),
         version=__version__,
         website_url="https://github.com/U-C4N/U-transkript",
+        lifespan=lifespan,
     )
     reads = ToolAnnotations(read_only_hint=True, open_world_hint=True)
     writes = ToolAnnotations(
@@ -534,7 +731,132 @@ def build_server(client: Client | None = None, config: Config | None = None) -> 
                 format=format,
             )
 
+    _add_extension_tools(tool, served, settings.translator)
     return server
+
+
+def _add_extension_tools(
+    tool: Callable[[ToolAnnotations], Callable[[Callable[..., Any]], Callable[..., Any]]],
+    served: Extension,
+    translator_name: str | None,
+) -> None:
+    """Register ``extension_next`` and ``extension_deliver`` with ``tool``: the assistant's
+    side of the browser extension's translations."""
+    serves = ToolAnnotations(
+        read_only_hint=False, destructive_hint=False, idempotent_hint=False, open_world_hint=False
+    )
+    desk = served.desk
+
+    def out(work: Work | None, note: str | None = None) -> WorkOut:
+        """``work`` and how many more jobs wait for the assistant."""
+        excluding = None if work is None else work.job_id
+        pending = served.board.assistant_jobs(excluding=excluding)
+        return WorkOut(work=None if work is None else _work(work), pending=pending, note=note)
+
+    @tool(serves)
+    async def extension_next(
+        wait_seconds: WaitArg = DEFAULT_WAIT, *, ctx: Context[Any, Any]
+    ) -> WorkOut:
+        """Wait for the next translation work of the utmax browser extension: a batch of
+        subtitle lines to translate. Answer it with extension_deliver; when work is null, call
+        extension_next again. Call it when the user asks you to serve the utmax extension."""
+        _extension_ready(served)
+        if translator_name is not None:
+            return WorkOut(
+                work=None,
+                pending=0,
+                note=(
+                    "This server translates for the extension by itself with "
+                    f"{translator_name} (UTMAX_TRANSLATOR), so there is no work for you."
+                ),
+            )
+        started = anyio.current_time()
+        while True:
+            remaining = wait_seconds - (anyio.current_time() - started)
+            if remaining <= 0:
+                return out(None, "No work came while this call waited; call extension_next again.")
+            # A cancelled call leaves its thread waiting; work it takes is handed out again.
+            work = await anyio.to_thread.run_sync(
+                desk.take, min(HEARTBEAT, remaining), abandon_on_cancel=True
+            )
+            if work is not None:
+                return out(work)
+            waited = min(anyio.current_time() - started, float(wait_seconds))
+            try:
+                await ctx.report_progress(
+                    waited, float(wait_seconds), "waiting for work from the utmax extension"
+                )
+            except Exception:  # progress is best effort; the wait goes on
+                log.debug("could not report the wait for extension work", exc_info=True)
+
+    @tool(serves)
+    async def extension_deliver(
+        work_id: WorkIdArg, items: ItemsArg = None, error: ErrorArg = None
+    ) -> WorkOut:
+        """Answer a work of extension_next with its translation (items), or with the reason
+        you cannot translate it (error). Returns the next work when one is ready; when work is
+        null, call extension_next again."""
+        _extension_ready(served)
+        if (items is None) == (error is None) or (error is not None and not error.strip()):
+            raise ToolError(
+                "extension_deliver needs either items (the translation) or error (why you "
+                "cannot translate the work), not both and not neither. Suggestion: pass items "
+                "with one {id, text} per item of work.request.items."
+            )
+        try:
+            if items is not None:
+                desk.answer(work_id, [item.model_dump() for item in items])
+            else:
+                desk.fail(work_id, (error or "").strip())
+        except InvalidResponse as refused:
+            raise ToolError(
+                f"The answer to work {work_id} cannot be used: {refused.reason}. Suggestion: "
+                "send one {id, text} per item, with the same ids in the same order, and no "
+                "empty text."
+            ) from refused
+        except WorkGone as gone:
+            raise ToolError(
+                f"There is no unanswered work {work_id}: it was answered already, or its job "
+                "was cancelled or has ended. Suggestion: call extension_next again for the "
+                "next work."
+            ) from gone
+        work = await anyio.to_thread.run_sync(desk.take, NEXT_WAIT, abandon_on_cancel=True)
+        if work is None:
+            return out(None, "No more work is ready; call extension_next again.")
+        return out(work)
+
+
+def _extension_ready(extension: Extension) -> None:
+    """Raise a tool error unless this process serves the browser extension."""
+    bridge = extension.bridge
+    if bridge is None:
+        raise ToolError(
+            "The utmax browser extension is turned off in this server (UTMAX_EXTENSION=0). "
+            "Suggestion: remove UTMAX_EXTENSION from the MCP server's environment, or set it "
+            "to 1, and restart the server."
+        )
+    if not bridge.serving:
+        port = bridge.port
+        raise ToolError(
+            f"Another process holds port {port}, so the utmax browser extension talks to that "
+            "process and not to this one. Suggestion: serve the extension from the session "
+            "whose utmax-mcp started first, or close it (this server takes the port over within "
+            "seconds), or give this server another port with UTMAX_EXTENSION_PORT and set the "
+            "same port in the extension."
+        )
+
+
+def _work(work: Work) -> WorkModel:
+    return WorkModel(
+        work_id=work.work_id,
+        job_id=work.job_id,
+        video_id=work.video_id,
+        title=work.title,
+        cues_done=work.cues_done,
+        cues_total=work.cues_total,
+        rules=work.rules,
+        request=work.request,
+    )
 
 
 async def download_file(
@@ -566,7 +888,7 @@ async def download_file(
     The worker also looks for the file, so a folder that cannot be searched is a tool error
     like any other file system error. ``report`` receives ``(progress, total, message)`` on the
     event loop, like ``Context.report_progress``: one bar for the whole call that only fills
-    (see ``_Counter``). The download threads only queue their progress and never wait for the
+    (see :class:`utmax.mcp.files.Counter`). The download threads only queue their progress and never wait for the
     event loop; a task on the loop sends it in order, and all of it before the call returns.
     When the caller is cancelled, the download stops and keeps its partial files, so the next
     call resumes it.
@@ -585,7 +907,7 @@ async def download_file(
     def work() -> DownloadOut:
         candidates: tuple[Container, ...] = (format,) if format is not None else ("mp4", "mkv")
         for kind in () if overwrite else candidates:
-            existing = _existing_download(directory, video_id, kind)
+            existing = existing_download(directory, video_id, kind)
             if existing is not None:
                 return DownloadOut(
                     path=str(existing),
@@ -736,7 +1058,7 @@ class _ProgressRelay:
     ) -> None:
         self._report = report
         self._cancel = cancel
-        self._counter = _Counter()
+        self._counter = Counter()
         self._pending: queue.SimpleQueue[tuple[float, float | None, str]] = queue.SimpleQueue()
         self._finished = anyio.Event()
         self._failed = False
@@ -747,7 +1069,7 @@ class _ProgressRelay:
             return
         counted = self._counter.count(update)
         if counted is not None:
-            self._pending.put((*counted, _progress_message(update)))
+            self._pending.put((*counted, progress_message(update)))
 
     def finish(self) -> None:
         """The download has ended: :meth:`deliver` returns once the queue is empty."""
@@ -784,10 +1106,7 @@ def tool_errors() -> Iterator[None]:
     except UTMaxError as error:
         raise ToolError(f"{error} Suggestion: {error.suggestion}") from error
     except OSError as error:
-        raise ToolError(
-            f"{error} Suggestion: check that UTMAX_DOWNLOAD_DIR names a folder the MCP server "
-            "can create and write to."
-        ) from error
+        raise ToolError(f"{error} Suggestion: {FOLDER_SUGGESTION}") from error
 
 
 def transcript_out(
@@ -906,10 +1225,7 @@ def save_subtitle_file(
         )
         if translate_to is not None:
             (transcript,) = translate_on_server(client, translator, transcript, [translate_to])
-    directory.mkdir(parents=True, exist_ok=True)
-    language = safe_name(transcript.language_code) or "subtitles"
-    name = default_filename(transcript.video, f"{language}.{format}")
-    path = transcript.save(directory / name, format=format)
+    path = write_subtitles(directory, transcript, format)
     return SavedOut(
         path=str(path),
         video_id=transcript.video.video_id,
@@ -948,17 +1264,6 @@ def _page(text: str, offset: int, max_chars: int | None) -> tuple[str, int | Non
     return text[offset:end], end
 
 
-def _existing_download(directory: Path, video_id: str, container: Container) -> Path | None:
-    """A finished download of ``video_id`` as ``container`` in ``directory``: utmax names it
-    ``"{title} [{video_id}].{ext}"``, or ``"{video_id}.{ext}"`` when nothing of the title is left
-    for a file name."""
-    if not directory.is_dir():
-        return None
-    named = directory.glob("* " + glob.escape(f"[{video_id}].{container}"))
-    plain = directory / f"{video_id}.{container}"
-    return min([*named, *([plain] if plain.is_file() else [])], default=None)
-
-
 def _bare_video(video_id: str) -> VideoInfo:
     """A video known only by its ID: enough for subtitles the download attaches to it."""
     return VideoInfo(video_id, "", "", "", 0.0, False)
@@ -983,57 +1288,6 @@ def _video(info: VideoInfo) -> VideoOut:
         duration_seconds=info.duration,
         url=info.url,
     )
-
-
-def _progress_message(update: Progress) -> str:
-    if update.phase != "downloading":
-        return update.phase
-    done = f"{update.bytes_done / 1_000_000:.1f}"
-    if update.bytes_total is None:
-        return f"downloading: {done} MB"
-    return f"downloading: {done} of {update.bytes_total / 1_000_000:.1f} MB"
-
-
-class _Counter:
-    """Turns the progress of one download into one bar that only fills.
-
-    utmax counts every phase of a download from zero, but a client draws one bar for the call.
-    The download fills the first half of it and muxing, which writes about as many bytes again,
-    the second, so the total is twice the download's size from the first update that knows it;
-    converting to MP3 reports no amounts and keeps the bar at half until the file is finished.
-    MCP progress must grow with every notification: an update that would not move the bar on is
-    left out, except the first one of a phase, which is sent one byte further so the client
-    still learns of the phase.
-    """
-
-    def __init__(self) -> None:
-        self._size: int | None = None
-        self._sent: int | None = None
-        self._phase: ProgressPhase | None = None
-
-    def count(self, update: Progress) -> tuple[int, int | None] | None:
-        """``(progress, total)`` for ``update``, or ``None`` when it would not move the bar."""
-        if update.phase == "downloading" and update.bytes_total:
-            self._size = update.bytes_total
-        size = self._size
-        total = None if size is None else 2 * size
-        if update.phase == "downloading" or size is None:
-            done = update.bytes_done
-        elif update.phase == "finished":
-            done = 2 * size
-        elif update.phase == "muxing" and update.bytes_total:
-            done = size + update.bytes_done * size // update.bytes_total
-        else:
-            done = size
-        if total is not None:
-            done = min(done, total)
-        if self._sent is not None and done <= self._sent:
-            if update.phase == self._phase:
-                return None
-            done = self._sent + 1
-            total = None if total is None else max(total, done)
-        self._sent, self._phase = done, update.phase
-        return done, total
 
 
 _MEMORY_SIZE = 8

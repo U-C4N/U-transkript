@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="color-scheme" content="light dark">
+    <title>utmax</title>
+    <link rel="stylesheet" href="popup.css">
+    <script type="module" src="popup.js"></script>
+  </head>
+  <body>
+    <header class="top">
+      <span class="brand">utmax</span>
+      <span class="link">
+        <span id="bulb" class="bulb" data-state="off" role="img" aria-label="not connected">
+          <svg viewBox="0 0 16 20" width="14" height="18" aria-hidden="true" focusable="false">
+            <path class="glass" d="M8 1a6 6 0 0 0-3.6 10.8c.7.6 1.1 1.3 1.1 2.2h5c0-.9.4-1.6 1.1-2.2A6 6 0 0 0 8 1z"/>
+            <rect class="base" x="5.5" y="15" width="5" height="1.6" rx=".6"/>
+            <rect class="base" x="6" y="17.4" width="4" height="1.6" rx=".6"/>
+          </svg>
+        </span>
+        <span id="bulb-label">not connected</span>
+      </span>
+    </header>
+
+    <h1 id="title" hidden></h1>
+    <p id="notice" class="notice" hidden></p>
+
+    <div id="saved" class="saved" role="group" aria-labelledby="saved-label" hidden>
+      <span id="saved-label" class="label" data-copy="saved"></span>
+      <div id="saved-list" class="saved-list"></div>
+    </div>
+
+    <div class="choices">
+      <div class="row">
+        <span class="label" data-copy="format"></span>
+        <div class="options inline">
+          <label><input type="radio" name="format" value="mp4" disabled> <span data-copy="mp4"></span></label>
+          <label><input type="radio" name="format" value="mp3" disabled> <span data-copy="mp3"></span></label>
+        </div>
+      </div>
+      <div class="row">
+        <span class="label" data-copy="subtitles"></span>
+        <div class="options">
+          <label><input type="radio" name="subtitles" value="none" disabled> <span data-copy="none"></span></label>
+          <label><input type="radio" name="subtitles" value="original" disabled> <span data-copy="original"></span></label>
+          <span class="translate">
+            <label><input type="radio" name="subtitles" value="translated" disabled> <span data-copy="translateTo"></span></label>
+            <select id="language" aria-label="Target language" disabled></select>
+          </span>
+        </div>
+      </div>
+    </div>
+
+    <div class="actions">
+      <button id="download" type="button" class="primary" data-copy="download" disabled></button>
+      <button id="subtitles-only" type="button" data-copy="subtitlesOnly" disabled></button>
+      <button id="show-on-video" type="button" data-copy="showOnVideo" disabled></button>
+    </div>
+    <label class="overlay"><input id="overlay" type="checkbox" checked> <span data-copy="overlay"></span></label>
+    <p id="action-error" class="error" hidden></p>
+
+    <ul id="jobs" class="jobs"></ul>
+
+    <p id="translation" class="translation" hidden></p>
+
+    <details class="settings">
+      <summary data-copy="settings"></summary>
+      <label class="port"><span data-copy="port"></span> <input id="port" type="number" min="1" max="65535" step="1" inputmode="numeric"></label>
+    </details>
+  </body>
+</html>
