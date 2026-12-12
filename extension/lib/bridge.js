@@ -20,6 +20,15 @@ export class BridgeError extends Error {
 }
 
 /**
+ * Whether the failure `error` may pass by itself, so the request is worth sending again: no
+ * answer (status 0), or a failure of utmax-mcp or of YouTube behind it (5xx). A refusal (4xx)
+ * stays until something changes.
+ */
+export function mayPass(error) {
+  return error instanceof BridgeError && (error.status === 0 || error.status >= 500);
+}
+
+/**
  * A client for the bridge on `port`.
  *
  * status() never throws: it gives { connected: true, status } when utmax answered, and

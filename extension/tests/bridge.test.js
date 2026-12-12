@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { BridgeError, createBridge, DEFAULT_PORT, PROTOCOL } from "../lib/bridge.js";
+import { BridgeError, createBridge, DEFAULT_PORT, mayPass, PROTOCOL } from "../lib/bridge.js";
 
 const STATUS = { name: "utmax", version: "0.3.0", protocol: 1, jobs: [] };
 const GET_HEADERS = { "X-Utmax-Extension": "1" };
@@ -142,4 +142,14 @@ test("a failure without an error body is still a BridgeError", async () => {
     assert.equal(thrown.status, 0);
     return true;
   });
+});
+
+test("only a missing answer or a server failure may pass by itself", () => {
+  assert.equal(mayPass(new BridgeError("no answer")), true);
+  assert.equal(mayPass(new BridgeError("YouTube failed", { status: 502 })), true);
+  assert.equal(mayPass(new BridgeError("failed", { status: 500 })), true);
+  assert.equal(mayPass(new BridgeError("bad id", { status: 400 })), false);
+  assert.equal(mayPass(new BridgeError("no route", { status: 404 })), false);
+  assert.equal(mayPass(new BridgeError("refused", { status: 403 })), false);
+  assert.equal(mayPass(null), false);
 });

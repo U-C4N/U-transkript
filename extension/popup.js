@@ -5,7 +5,7 @@
  * model into the page. Text from the server or from YouTube is set with textContent only.
  */
 
-import { createBridge } from "./lib/bridge.js";
+import { createBridge, mayPass } from "./lib/bridge.js";
 import { DEFAULTS, normalizeChoices } from "./lib/choices.js";
 import { iconPaths } from "./lib/icons.js";
 import { videoIdFromUrl } from "./lib/video.js";
@@ -181,10 +181,11 @@ function setIcon(connected) {
 }
 
 function loadVideo(connected) {
-  if (!connected || !state.videoId || state.video || state.videoError || state.videoLoading) {
+  if (!connected || !state.videoId || state.video || state.videoLoading) {
     return;
   }
-  if (Date.now() < state.videoRetryAt) {
+  // A refusal stays; a failure that may pass (such as YouTube not answering) is asked again.
+  if ((state.videoError && !mayPass(state.videoError)) || Date.now() < state.videoRetryAt) {
     return;
   }
   const generation = state.generation;
@@ -196,16 +197,18 @@ function loadVideo(connected) {
       (answer) => {
         if (generation === state.generation) {
           state.video = answer;
+          state.videoError = null;
         }
       },
       (error) => {
         if (generation !== state.generation) {
           return;
         }
-        if (error?.status === 0) {
-          // Not answered in time, or the connection dropped: ask again later.
+        if (mayPass(error)) {
+          // Not answered in time, the connection dropped, or YouTube failed: ask again later.
           state.videoRetryAt = Date.now() + VIDEO_RETRY_MS;
-        } else {
+        }
+        if (error?.status !== 0) {
           state.videoError = error;
         }
       },
