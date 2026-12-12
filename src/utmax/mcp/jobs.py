@@ -11,10 +11,11 @@ earlier job of the same video and language when the board has one.
 Three worker threads run the jobs, each one job at a time in order. A job with a translation
 goes to the translation thread first: it makes the skip check, fetches the source and uses a
 track written by people in the target language when the video has one, or the source itself
-when it is in the target language, else the server's translator (``UTMAX_TRANSLATOR``). Only a job that needs the assistant goes on to the assistant
-thread, which translates through the :class:`~utmax.mcp.assistant.WorkDesk` one job at a time,
-in the order the jobs were made. Every other job, and every job whose translation is finished,
-goes to the file thread. So a job that waits for the assistant does not hold up the others.
+when it is in the target language, else the server's translator (``UTMAX_TRANSLATOR``). Only a
+job that needs the assistant goes on to the assistant thread, which translates through the
+:class:`~utmax.mcp.assistant.WorkDesk` one job at a time, in the order the jobs were made.
+Every other job, and every job whose translation is finished, goes to the file thread. So a
+job that waits for the assistant does not hold up the others.
 
 Jobs live in memory; the newest ``KEEP`` are kept. The board logs to ``utmax.mcp.jobs``.
 """
