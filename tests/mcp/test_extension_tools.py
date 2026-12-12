@@ -63,6 +63,9 @@ class Stub:
     def cancel(self, job_id: str) -> dict[str, Any]:
         raise AssertionError("not asked")
 
+    def subtitles(self, video: str) -> dict[str, Any]:
+        raise AssertionError("not asked")
+
 
 @pytest.fixture
 def extensions() -> Iterator[list[Extension]]:
@@ -283,21 +286,35 @@ def test_a_click_in_the_extension_ends_as_a_file_with_both_tracks(
     monkeypatch.setattr(mcp_server, "NEXT_WAIT", 1.0)
     server, extension = serve(extensions, Client(transport=LongCaptions(150)), tmp_path)
 
-    async def main() -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
+    async def main() -> tuple[
+        list[dict[str, Any]], dict[str, Any], dict[str, Any], list[dict[str, Any]]
+    ]:
         async with MCPClient(server, raise_exceptions=True) as client:
             job = await bridge(extension, "POST", "/v1/jobs", TRANSLATED)
             work = output(await client.call_tool("extension_next", {"wait_seconds": 10}))["work"]
             handed = []
+            shown = []
             while work is not None:
                 handed.append(work)
                 answer = {"work_id": work["work_id"], "items": upper(work)}
                 work = output(await client.call_tool("extension_deliver", answer))["work"]
+                shown.append(await bridge(extension, "GET", f"/v1/videos/{VIDEO_ID}/subtitles"))
             done = await wait_for_job(extension, job["id"])
             status = await bridge(extension, "GET", "/v1/status")
-            return handed, done, status
+            shown.append(await bridge(extension, "GET", f"/v1/videos/{VIDEO_ID}/subtitles"))
+            return handed, done, status, shown
 
-    handed, done, status = anyio.run(main)
+    handed, done, status, shown = anyio.run(main)
 
+    # The player had the first batch's lines while the second was out, then all of them.
+    half, whole = shown[0], shown[-1]
+    assert (half["job_id"], half["language"]) == (done["id"], "tr")
+    assert (half["complete"], half["pending"]) == (False, True)
+    assert [cue["text"] for cue in half["cues"]] == [
+        item["text"].upper() for item in handed[0]["request"]["items"]
+    ]
+    assert (whole["complete"], whole["pending"]) == (True, False)
+    assert [cue["text"] for cue in whole["cues"]] == [f"LINE {i}" for i in range(150)]
     assert len(handed) == 2  # the second batch came back from extension_deliver
     first = handed[0]
     assert first["request"]["target_language"] == {"code": "tr", "name": "Turkish"}

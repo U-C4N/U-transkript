@@ -289,6 +289,8 @@ class AssistantTranslator(Translator):
         cues_total: the cues of the whole translation, for the work's progress.
         cancel: set when the job is cancelled; a waiting batch then fails at once.
         on_taken: called when a batch is handed out for the first time.
+        on_items: called with the ids and texts of every answered batch, before
+            ``on_answered``; the ids are the engine's, the positions of the cues with text.
         on_answered: called with the cues answered so far after every answered batch.
         engine: the engine options; batches of ``BATCH_ITEMS`` cues and ``BATCH_CHARS``
             characters, one at a time, unless given.
@@ -304,6 +306,7 @@ class AssistantTranslator(Translator):
         cues_total: int,
         cancel: threading.Event,
         on_taken: Callable[[], None] | None = None,
+        on_items: Callable[[Mapping[int, str]], None] | None = None,
         on_answered: Callable[[int], None] | None = None,
         **engine: Unpack[EngineOptions],
     ) -> None:
@@ -318,6 +321,7 @@ class AssistantTranslator(Translator):
         self.cues_total = cues_total
         self.cancel = cancel
         self.on_taken = on_taken
+        self.on_items = on_items
         self.on_answered = on_answered
         self._done = 0
         self._lock = threading.Lock()
@@ -351,6 +355,10 @@ class AssistantTranslator(Translator):
         with self._lock:
             self._done += len(ids)
             done = self._done
+        lines = self.on_items
+        if lines is not None:
+            # The desk checked the answer already; this is the engine's own reading of it.
+            _report(lambda: lines(parse_response(raw, ids)))
         callback = self.on_answered
         if callback is not None:
             _report(lambda: callback(done))

@@ -5,6 +5,7 @@ requests from the job board (protocol 1):
 
 - ``GET /v1/status``: the board's status, with the newest jobs.
 - ``GET /v1/videos/{video_id}``: a video's title and subtitle tracks.
+- ``GET /v1/videos/{video_id}/subtitles``: the translated lines to show on YouTube's player.
 - ``POST /v1/jobs``: a new job, from a JSON object; answers 201.
 - ``POST /v1/jobs/{id}/cancel``: cancels a job.
 
@@ -76,6 +77,8 @@ class Board(Protocol):
     def add(self, request: Mapping[str, Any]) -> dict[str, Any]: ...
 
     def cancel(self, job_id: str) -> dict[str, Any]: ...
+
+    def subtitles(self, video: str) -> dict[str, Any]: ...
 
 
 class _Refusal(Exception):
@@ -231,6 +234,14 @@ class _Handler(BaseHTTPRequestHandler):
         if len(parts) == 4 and parts[:3] == ["", "v1", "videos"] and parts[3]:
             video = unquote(parts[3])
             return "GET", lambda: (200, board.video(video))
+        if (
+            len(parts) == 5
+            and parts[:3] == ["", "v1", "videos"]
+            and parts[3]
+            and parts[4] == "subtitles"
+        ):
+            video = unquote(parts[3])
+            return "GET", lambda: (200, board.subtitles(video))
         if (
             len(parts) == 5
             and parts[:3] == ["", "v1", "jobs"]

@@ -570,6 +570,16 @@ def test_a_second_equal_job_is_the_first_one(tmp_path: Path, boards: list[JobBoa
             InvalidOption,
             "needs subtitles",
         ),
+        (
+            {"video": VIDEO_ID, "output": "player", "subtitles": "none"},
+            InvalidOption,
+            "player.*needs a translation",
+        ),
+        (
+            {"video": VIDEO_ID, "output": "player", "subtitles": "original"},
+            InvalidOption,
+            "player.*needs a translation",
+        ),
     ],
 )
 def test_bad_requests_are_refused(
@@ -725,3 +735,246 @@ def test_close_cancels_what_runs_and_start_works_again(
     assert wait_for(board, late["id"])["state"] == "done"
     board.close()
     board.close()  # closing twice is harmless
+
+
+# Translated subtitles on the player (spec section 5.8).
+
+PLAYER = {"video": VIDEO_ID, "output": "player", "subtitles": "translated", "language": "tr"}
+NO_SUBTITLES = {
+    "video_id": VIDEO_ID,
+    "job_id": None,
+    "language": None,
+    "complete": False,
+    "pending": False,
+    "cues": [],
+}
+
+
+def cues_of(transcript: Transcript, texts: dict[int, str] | None = None) -> list[dict[str, Any]]:
+    """The answer's cues for the cues of ``transcript`` that have text, with ``texts`` by
+    position when given."""
+    cues = [segment for segment in transcript.segments if segment.text.strip()]
+    chosen = texts if texts is not None else {i: cue.text for i, cue in enumerate(cues)}
+    return [
+        {"start": round(cues[i].start, 3), "end": round(cues[i].end, 3), "text": text}
+        for i, text in sorted(chosen.items())
+    ]
+
+
+def wait_until(condition: Any, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline, "the condition never held"
+        time.sleep(0.005)
+
+
+def test_a_player_job_shows_the_translation_and_writes_no_file(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    existing = tmp_path / f"{NAME}.mp4"
+    existing.write_bytes(b"a finished download")
+    youtube = FakeYouTube()
+    client = Client(transport=youtube)
+    translator = FakeTranslator(name=MODEL)
+    board = board_for(
+        boards, client, tmp_path, server_translate=server_translate(client, translator)
+    )
+
+    job = board.add(PLAYER)
+    assert set(job) == JOB_KEYS
+    assert job["output"] == "player"
+    done = wait_for(board, job["id"])
+
+    assert done["state"] == "done", done
+    assert done["message"] == "showing on the video"
+    assert (done["path"], done["files"], done["skipped"]) == (None, [], False)
+    assert done["title"] == TITLE
+    assert translator.requests
+    assert list(tmp_path.iterdir()) == [existing]
+    assert existing.read_bytes() == b"a finished download"
+    assert youtube.media.requests == []
+
+
+def test_a_player_job_with_a_track_written_by_people_says_so(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    desk = WorkDesk()
+    board = board_for(boards, Client(transport=FakeYouTube()), tmp_path, desk)
+
+    done = wait_for(board, board.add({**PLAYER, "language": "de"})["id"])
+
+    assert done["state"] == "done", done
+    assert done["message"].endswith("nothing was translated")
+    assert (done["path"], done["files"]) == (None, [])
+    assert desk.take(0.05) is None
+    answer = board.subtitles(VIDEO_ID)
+    assert answer["complete"] is True
+    assert [cue["text"] for cue in answer["cues"]] == ["Wir sind keine Fremden"]
+
+
+def test_a_second_job_uses_the_translation_made_earlier(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    client = Client(transport=FakeYouTube())
+    translator = FakeTranslator(name=MODEL)
+    board = board_for(
+        boards, client, tmp_path, server_translate=server_translate(client, translator)
+    )
+    shown = wait_for(board, board.add(PLAYER)["id"])
+    assert shown["state"] == "done", shown
+    asked = len(translator.requests)
+    assert asked
+
+    media = wait_for(board, board.add({**PLAYER, "output": "mp4"})["id"])
+    srt = wait_for(board, board.add({**PLAYER, "output": "subtitles"})["id"])
+
+    for job in (media, srt):
+        assert job["state"] == "done", job
+        assert job["message"] == "used the translation made earlier"
+    assert len(translator.requests) == asked
+    tracks = subtitle_tracks(Path(media["path"]))
+    assert [(track.extended_language, track.flags & 1) for track in tracks] == [
+        ("en", 0),
+        ("tr", 1),
+    ]
+    assert "WE'RE NO STRANGERS TO LOVE" in Path(srt["path"]).read_text(encoding="utf-8")
+    # The language codes are compared as they are.
+    other = wait_for(board, board.add({**PLAYER, "language": "tr-TR"})["id"])
+    assert other["message"] == "showing on the video"
+    assert len(translator.requests) > asked
+
+
+def test_a_job_that_waits_behind_the_same_translation_uses_it(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    desk = WorkDesk()
+    board = board_for(boards, Client(transport=FakeYouTube()), tmp_path, desk)
+    first = board.add(PLAYER)
+    wait_for(board, first["id"], "waiting_for_assistant")
+    second = board.add({**PLAYER, "output": "subtitles"})
+    wait_for(board, second["id"], "waiting_for_assistant")
+
+    work = take(desk)
+    desk.answer(work.work_id, upper(work))
+
+    assert wait_for(board, first["id"])["message"] == "showing on the video"
+    written = wait_for(board, second["id"])
+    assert written["state"] == "done", written
+    assert written["message"] == "used the translation made earlier"
+    assert desk.take(0.05) is None
+
+
+def test_the_subtitles_of_a_video_without_translations(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    youtube = FakeYouTube()
+    board = board_for(boards, Client(transport=youtube), tmp_path, start=False)
+
+    assert board.subtitles(VIDEO_ID) == NO_SUBTITLES
+    assert board.subtitles(f"https://youtu.be/{VIDEO_ID}") == NO_SUBTITLES
+    with pytest.raises(InvalidVideoId):
+        board.subtitles("not a video")
+    board.add({"video": VIDEO_ID, "output": "subtitles", "subtitles": "original"})
+    assert board.subtitles(VIDEO_ID) == NO_SUBTITLES
+    assert youtube.api.requests == []
+
+
+def test_the_subtitles_of_a_finished_translation(tmp_path: Path, boards: list[JobBoard]) -> None:
+    client = Client(transport=FakeYouTube())
+    board = board_for(
+        boards,
+        client,
+        tmp_path,
+        server_translate=server_translate(client, FakeTranslator(name=MODEL)),
+    )
+    job = wait_for(board, board.add(PLAYER)["id"])
+
+    answer = board.subtitles(VIDEO_ID)
+
+    source = client.fetch(VIDEO_ID)
+    assert answer == {
+        "video_id": VIDEO_ID,
+        "job_id": job["id"],
+        "language": "tr",
+        "complete": True,
+        "pending": False,
+        "cues": cues_of(source, {i: cue["text"].upper() for i, cue in enumerate(cues_of(source))}),
+    }
+    starts = [cue["start"] for cue in answer["cues"]]
+    assert starts == sorted(starts)
+    assert all(cue["start"] < cue["end"] for cue in answer["cues"])
+
+
+def test_failed_and_cancelled_translations_have_no_subtitles(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    silent = board_for(boards, Client(transport=FakeYouTube(captions=False)), tmp_path)
+    failed = wait_for(silent, silent.add(PLAYER)["id"])
+    assert failed["state"] == "failed"
+    assert silent.subtitles(VIDEO_ID) == NO_SUBTITLES
+
+    idle = board_for(boards, Client(transport=FakeYouTube()), tmp_path, start=False)
+    cancelled = idle.add(PLAYER)
+    assert idle.subtitles(VIDEO_ID)["pending"] is True
+    idle.cancel(cancelled["id"])
+    assert idle.subtitles(VIDEO_ID) == NO_SUBTITLES
+
+
+def test_the_subtitles_of_a_translation_that_is_half_done(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    desk = WorkDesk()
+    client = Client(transport=LongCaptions(150))
+    board = board_for(boards, client, tmp_path, desk)
+    job = board.add(PLAYER)
+    source = client.fetch(VIDEO_ID)
+
+    first = take(desk)
+    assert board.subtitles(VIDEO_ID) == {**NO_SUBTITLES, "pending": True}
+    desk.answer(first.work_id, upper(first))
+    wait_until(lambda: board.subtitles(VIDEO_ID)["cues"])
+
+    half = board.subtitles(VIDEO_ID)
+    lines = {item["id"]: item["text"].upper() for item in first.request["items"]}
+    assert 0 < len(lines) < 150
+    assert half == {
+        "video_id": VIDEO_ID,
+        "job_id": job["id"],
+        "language": "tr",
+        "complete": False,
+        "pending": True,
+        "cues": cues_of(source, lines),
+    }
+
+    second = take(desk)
+    desk.answer(second.work_id, upper(second))
+    assert wait_for(board, job["id"])["state"] == "done"
+    whole = board.subtitles(VIDEO_ID)
+    assert (whole["complete"], whole["pending"]) == (True, False)
+    assert [cue["text"] for cue in whole["cues"]] == [f"LINE {i}" for i in range(150)]
+    assert whole["cues"] == cues_of(source, {i: f"LINE {i}" for i in range(150)})
+
+
+def test_the_newest_translation_with_lines_is_answered(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    desk = WorkDesk()
+    board = board_for(boards, Client(transport=FakeYouTube()), tmp_path, desk)
+    turkish = board.add(PLAYER)
+    work = take(desk)
+    desk.answer(work.work_id, upper(work))
+    wait_for(board, turkish["id"])
+
+    french = board.add({**PLAYER, "language": "fr"})
+    wait_for(board, french["id"], "waiting_for_assistant")
+    older = board.subtitles(VIDEO_ID)
+    assert (older["job_id"], older["language"]) == (turkish["id"], "tr")
+    assert (older["complete"], older["pending"]) == (True, True)
+
+    work = take(desk)
+    desk.answer(work.work_id, [{**item, "text": "fr " + item["text"]} for item in upper(work)])
+    wait_for(board, french["id"])
+    newer = board.subtitles(VIDEO_ID)
+    assert (newer["job_id"], newer["language"]) == (french["id"], "fr")
+    assert (newer["complete"], newer["pending"]) == (True, False)
+    assert all(cue["text"].startswith("fr ") for cue in newer["cues"])

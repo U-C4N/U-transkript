@@ -313,6 +313,45 @@ def test_the_callbacks_report_taking_and_answering() -> None:
     assert answered == [2]
 
 
+def test_on_items_gets_the_lines_of_each_answered_batch_before_on_answered() -> None:
+    desk = WorkDesk()
+    reported: list[tuple[str, Any]] = []
+    assistant = AssistantTranslator(
+        desk,
+        job_id="job-1",
+        video_id="dQw4w9WgXcQ",
+        title="Never Gonna Give You Up",
+        cues_total=5,
+        cancel=threading.Event(),
+        on_items=lambda items: reported.append(("items", dict(items))),
+        on_answered=lambda done: reported.append(("answered", done)),
+    )
+    call = ask(assistant, "Hello", "World", start=3)
+    work = desk.take(1.0)
+    assert work is not None
+    desk.answer(work.work_id, [{"id": 3, "text": " Merhaba "}, {"id": 4, "text": "Dünya"}])
+    call.join()
+
+    assert call.error is None
+    assert reported == [("items", {3: "Merhaba", 4: "Dünya"}), ("answered", 2)]
+
+
+def test_a_failing_on_items_does_not_stop_the_translation() -> None:
+    desk = WorkDesk()
+
+    def broken(items: Any) -> None:
+        raise RuntimeError("broken")
+
+    assistant = translator(desk, on_items=broken)
+    call = ask(assistant, "Hello")
+    work = desk.take(1.0)
+    assert work is not None
+    desk.answer(work.work_id, [{"id": 0, "text": "Merhaba"}])
+    call.join()
+
+    assert call.error is None
+
+
 def test_the_engine_translates_a_whole_transcript_through_the_desk() -> None:
     desk = WorkDesk()
     words = ("one", "two", "three", "four", "five")

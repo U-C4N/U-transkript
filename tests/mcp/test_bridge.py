@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from utmax.errors import InvalidOption, VideoUnavailable
+from utmax.errors import InvalidOption, InvalidVideoId, VideoUnavailable
 from utmax.mcp.bridge import HEADER, MAX_BODY, Board, Bridge, _local_host
 
 EXTENSION_ORIGIN = "chrome-extension://abcdefghijklmnop"
@@ -47,6 +47,17 @@ class StubBoard:
     def cancel(self, job_id: str) -> dict[str, Any]:
         self._call("cancel", job_id)
         return {"id": job_id, "state": "cancelled"}
+
+    def subtitles(self, video: str) -> dict[str, Any]:
+        self._call("subtitles", video)
+        return {
+            "video_id": video,
+            "job_id": "j1",
+            "language": "tr",
+            "complete": False,
+            "pending": True,
+            "cues": [{"start": 0.079, "end": 2.559, "text": self.title}],
+        }
 
 
 class Answer:
@@ -299,6 +310,42 @@ def test_a_video(bridge: Bridge, board: StubBoard) -> None:
     assert gone.json() == {
         "error": {"message": "The video is gone.", "suggestion": VideoUnavailable.suggestion}
     }
+
+
+def test_the_subtitles_of_a_video(bridge: Bridge, board: StubBoard) -> None:
+    board.title = "Şarkı ♪"
+    answer = call(bridge, "GET", "/v1/videos/dQw4w9WgXcQ/subtitles")
+    assert answer.status == 200
+    assert answer.json() == board.subtitles("dQw4w9WgXcQ")
+    assert answer.headers["Content-Type"] == "application/json; charset=utf-8"
+    assert board.calls[0] == ("subtitles", "dQw4w9WgXcQ")
+    board.calls.clear()
+
+    assert call(bridge, "GET", "/v1/videos/dQw4w9WgXcQ/subtitles?t=1").status == 200
+    assert call(bridge, "GET", "/v1/videos/dQw4w9WgXcQ?t=1").status == 200
+    assert board.calls == [("subtitles", "dQw4w9WgXcQ"), ("video", "dQw4w9WgXcQ")]
+    board.calls.clear()
+
+    assert call(bridge, "POST", "/v1/videos/dQw4w9WgXcQ/subtitles", body=b"{}").status == 405
+    assert call(bridge, "GET", "/v1/videos/dQw4w9WgXcQ/tracks").status == 404
+    assert call(bridge, "GET", "/v1/videos//subtitles").status == 404
+    for headers, extension in (({}, False), ({"Origin": "https://evil.example"}, True)):
+        refused = call(
+            bridge,
+            "GET",
+            "/v1/videos/dQw4w9WgXcQ/subtitles",
+            headers=headers,
+            extension=extension,
+        )
+        assert refused.status == 403
+        assert "Access-Control-Allow-Origin" not in refused.headers
+    assert board.calls == []
+
+    board.raises["subtitles"] = InvalidVideoId("not a video is not a video ID.")
+    bad = call(bridge, "GET", "/v1/videos/not%20a%20video/subtitles")
+    assert bad.status == 400
+    assert bad.json()["error"]["message"] == "not a video is not a video ID."
+    assert board.calls == [("subtitles", "not a video")]
 
 
 def test_unknown_paths_and_methods(bridge: Bridge, board: StubBoard) -> None:

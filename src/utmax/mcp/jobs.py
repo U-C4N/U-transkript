@@ -3,7 +3,10 @@
 A job downloads a video as ``.mp4`` or ``.mp3``, or writes its subtitles as an ``.srt``, with
 no subtitles, the video's own, or a translation. It reuses what the ``download`` and
 ``save_subtitles`` tools use, so file names, the download folder, the default subtitle track and
-the error texts are the same as there.
+the error texts are the same as there. A ``player`` job only translates, for YouTube's player:
+it writes no file, and :meth:`JobBoard.subtitles` answers its lines, also while the assistant
+is still translating them. A job that needs a translation uses the whole translation of an
+earlier job of the same video and language when the board has one.
 
 Three worker threads run the jobs, each one job at a time in order. A job with a translation
 goes to the translation thread first: it makes the skip check, fetches the source and uses a
@@ -41,7 +44,7 @@ from utmax.mcp.files import (
     progress_message,
     write_subtitles,
 )
-from utmax.models import Container, Progress, Track, TrackList, Transcript
+from utmax.models import Container, Progress, Segment, Track, TrackList, Transcript
 
 __all__ = ["KEEP", "PROTOCOL", "JobBoard", "ServerTranslate"]
 
@@ -51,7 +54,7 @@ PROTOCOL = 1
 KEEP = 20
 ServerTranslate = Callable[[Transcript, str], Transcript]
 
-Output = Literal["mp4", "mp3", "subtitles"]
+Output = Literal["mp4", "mp3", "subtitles", "player"]
 Subtitles = Literal["none", "original", "translated"]
 State = Literal[
     "queued", "waiting_for_assistant", "translating", "downloading", "done", "failed", "cancelled"
@@ -60,6 +63,10 @@ State = Literal[
 _OUTPUTS: tuple[str, ...] = get_args(Output)
 _SUBTITLES: tuple[str, ...] = get_args(Subtitles)
 _FINAL = frozenset({"done", "failed", "cancelled"})
+# Jobs whose translation the player never shows.
+_ENDED_BADLY = frozenset({"failed", "cancelled"})
+_SHOWING = "showing on the video"
+_EARLIER = "used the translation made earlier"
 # A language code such as "tr", "pt-BR" or "zh-Hans", as the server's tools take it.
 _LANGUAGE_CODE = re.compile(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*")
 # Seconds close() waits for a worker thread to stop.
@@ -98,6 +105,10 @@ class _Job:
     asks_assistant: bool = False
     source: Transcript | None = None
     translation: Transcript | None = None
+    # While the assistant translates: the cues it translates (those of the prepared source
+    # with text, in the engine's order) and the lines answered so far, by the engine's ids.
+    cues: tuple[Segment, ...] = ()
+    lines: dict[int, str] = field(default_factory=dict)
 
     @property
     def final(self) -> bool:
@@ -258,6 +269,57 @@ class JobBoard:
             "tracks": listed,
         }
 
+    def subtitles(self, video: str) -> dict[str, Any]:
+        """The ``GET /v1/videos/{video_id}/subtitles`` answer: the translated lines to show on
+        YouTube's player.
+
+        They come from the newest translation of the video, of a job that did not fail and was
+        not cancelled, that has lines: its whole translation (``complete``) or the lines the
+        assistant answered so far. ``pending`` is true while such a job is unfinished and its
+        translation is not whole yet.
+
+        Raises:
+            InvalidVideoId: ``video`` holds no video ID.
+        """
+        video_id = parse_video_id(video)
+        answer: dict[str, Any] = {
+            "video_id": video_id,
+            "job_id": None,
+            "language": None,
+            "complete": False,
+            "pending": False,
+            "cues": [],
+        }
+        found: list[tuple[float, float, str]] = []
+        with self._lock:
+            jobs = [
+                job
+                for job in reversed(self._jobs.values())
+                if job.video_id == video_id
+                and job.subtitles == "translated"
+                and job.state not in _ENDED_BADLY
+            ]
+            answer["pending"] = any(not job.final and job.translation is None for job in jobs)
+            for job in jobs:
+                if job.translation is not None:
+                    found = [(cue.start, cue.end, cue.text) for cue in job.translation.segments]
+                elif job.lines:
+                    found = [
+                        (job.cues[i].start, job.cues[i].end, text) for i, text in job.lines.items()
+                    ]
+                else:
+                    continue
+                answer.update(
+                    job_id=job.id, language=job.language, complete=job.translation is not None
+                )
+                break
+        answer["cues"] = [
+            {"start": round(start, 3), "end": round(end, 3), "text": text}
+            for start, end, text in sorted(found, key=lambda cue: cue[0])
+            if text.strip()
+        ]
+        return answer
+
     def add(self, request: Mapping[str, Any]) -> dict[str, Any]:
         """Make the job ``request`` asks for (``video``, ``output``, ``subtitles``,
         ``language``, ``overwrite``); an equal job that is not finished is answered instead.
@@ -314,10 +376,13 @@ class JobBoard:
                 self._fail(job, error)
 
     def _translate(self, job: _Job) -> None:
-        """The translation thread: the skip check, the source, then a track written by people
-        or the server's translation; a job that needs the assistant goes on to its thread.
-        Nothing here waits for the assistant."""
-        if job.output != "subtitles" and self._skipped(job, job.output):
+        """The translation thread: the skip check, a translation made earlier, the source, then
+        a track written by people or the server's translation; a job that needs the assistant
+        goes on to its thread. Nothing here waits for the assistant."""
+        kind = _media(job.output)
+        if kind is not None and self._skipped(job, kind):
+            return
+        if self._reused(job):
             return
         self._update(job, message="fetching the subtitles")
         tracks = self._client.list_tracks(job.video_id)
@@ -343,24 +408,64 @@ class JobBoard:
             assistant.put(job)
 
     def _assist(self, job: _Job) -> None:
-        """The assistant thread: the job's translation, written by the assistant."""
+        """The assistant thread: the job's translation, written by the assistant, unless a job
+        that was translated meanwhile made it already."""
         source = job.source
         assert source is not None
         try:
+            if self._reused(job):
+                return
             translation = self._ask_assistant(job, source, job.language or "")
         finally:
             with self._lock:
                 job.asks_assistant = False
         self._translated(job, source, translation, None)
 
+    def _reused(self, job: _Job) -> bool:
+        """Whether ``job`` is taken care of: ended, or given the whole translation of another
+        job of the same video and language, whatever became of that job's files."""
+        with self._lock:
+            if job.final:
+                return True
+            earlier = next(
+                (
+                    other
+                    for other in reversed(self._jobs.values())
+                    if other is not job
+                    and other.translation is not None
+                    and other.video_id == job.video_id
+                    and other.language == job.language
+                ),
+                None,
+            )
+            if earlier is None:
+                return False
+            source, translation, title = earlier.source, earlier.translation, earlier.title
+        assert source is not None
+        assert translation is not None
+        self._update(job, title=title)
+        self._translated(job, source, translation, _EARLIER)
+        return True
+
     def _translated(
         self, job: _Job, source: Transcript, translation: Transcript, note: str | None
     ) -> None:
-        """The translation of ``job`` is ready: on to the file thread."""
+        """The translation of ``job`` is ready: on to the file thread, or done for the player."""
         with self._lock:
             if job.final:
                 return
             job.source, job.translation, job.note = source, translation, note
+            if job.output == "player":
+                self._set(
+                    job,
+                    "done",
+                    progress=1.0,
+                    message=note or _SHOWING,
+                    path=None,
+                    files=[],
+                    skipped=False,
+                )
+                return
             self._set(job, "queued", progress=None, message="waiting for the download")
             files = self._files
         files.put(job)
@@ -368,7 +473,19 @@ class JobBoard:
     def _ask_assistant(self, job: _Job, source: Transcript, language: str) -> Transcript:
         """``source`` translated by the assistant, batch by batch through the desk."""
         prepared = source.merge_sentences() if source.is_generated else source
-        total = sum(1 for segment in prepared if segment.text.strip())
+        # The engine numbers the cues with text in order; its ids are positions in ``cues``.
+        cues = tuple(segment for segment in prepared.segments if segment.text.strip())
+        total = len(cues)
+        with self._lock:
+            job.cues, job.lines = cues, {}
+
+        def answered(items: Mapping[int, str]) -> None:
+            with self._lock:
+                if job.final:
+                    return
+                for index, text in items.items():
+                    if 0 <= index < total:
+                        job.lines[index] = text
 
         def translated(done: int) -> None:
             if done >= total:
@@ -389,6 +506,7 @@ class JobBoard:
             cues_total=total,
             cancel=job.cancel,
             on_taken=lambda: self._taken(job, total),
+            on_items=answered,
             on_answered=translated,
         )
         return self._client.translate(prepared, language, model=translator, resegment=False)
@@ -402,10 +520,11 @@ class JobBoard:
 
     def _write(self, job: _Job) -> None:
         """The file thread: the skip check unless made, then the file."""
-        if job.output != "subtitles" and not job.checked and self._skipped(job, job.output):
+        kind = _media(job.output)
+        if kind is not None and not job.checked and self._skipped(job, kind):
             return
         self._update(job, state="downloading", progress=None, message="starting")
-        if job.output == "subtitles":
+        if kind is None:
             transcript = job.translation or self._source(job)
             path = str(write_subtitles(self._directory, transcript))
             self._finish(job, path=path, files=[path])
@@ -416,7 +535,7 @@ class JobBoard:
         result = self._client.download(
             job.video_id,
             self._directory,
-            format=job.output,
+            format=kind,
             quality="best",
             subtitles=chosen,
             subtitle_mode="embed",
@@ -523,7 +642,7 @@ class JobBoard:
         self,
         job: _Job,
         *,
-        path: str,
+        path: str | None,
         files: list[str],
         skipped: bool = False,
         message: str | None = None,
@@ -576,6 +695,13 @@ class JobBoard:
             del self._jobs[job.id]
 
 
+def _media(output: Output) -> Container | None:
+    """The kind of media file a job of ``output`` downloads; ``None`` when it downloads none."""
+    if output in {"mp4", "mp3"}:
+        return output
+    return None
+
+
 def _written_by_people(
     tracks: TrackList, source: Transcript, language: str
 ) -> Track | Transcript | None:
@@ -606,14 +732,19 @@ def _validate(
     output = request.get("output")
     if output not in _OUTPUTS:
         raise InvalidOption(
-            f"output must be mp4, mp3 or subtitles, not {output!r}.",
-            suggestion='Send "output" as "mp4", "mp3" or "subtitles".',
+            f"output must be mp4, mp3, subtitles or player, not {output!r}.",
+            suggestion='Send "output" as "mp4", "mp3", "subtitles" or "player".',
         )
     subtitles = request.get("subtitles")
     if subtitles not in _SUBTITLES:
         raise InvalidOption(
             f"subtitles must be none, original or translated, not {subtitles!r}.",
             suggestion='Send "subtitles" as "none", "original" or "translated".',
+        )
+    if output == "player" and subtitles != "translated":
+        raise InvalidOption(
+            f'A "player" job needs a translation: subtitles "translated", not {subtitles!r}.',
+            suggestion='Choose "Translate to" and a language for "Show on video".',
         )
     if output == "subtitles" and subtitles == "none":
         raise InvalidOption(
