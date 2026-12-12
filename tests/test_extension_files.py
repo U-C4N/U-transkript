@@ -183,7 +183,7 @@ def test_the_panel_has_the_controls_of_the_design() -> None:
     page = _page()
     ids = {
         "bulb", "title", "notice", "language", "download", "subtitles-only", "jobs",
-        "translation", "port", "show-on-video", "overlay",
+        "translation", "port", "show-on-video", "overlay", "saved", "saved-list",
     }  # fmt: skip
     assert ids <= page.ids
     assert page.radios["format"] == {"mp4", "mp3"}
