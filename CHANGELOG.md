@@ -4,6 +4,36 @@ All notable changes to u-transcript max are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [PEP 440](https://peps.python.org/pep-0440/).
 
+## 0.3.0 — not yet released
+
+A Chrome extension: one click on a YouTube page downloads the video or its audio, with its own
+or translated subtitles, through the MCP server your assistant already runs.
+
+### Added
+
+- A Chrome extension in `extension/`, loaded with "Load unpacked" (it is not in the Chrome Web
+  Store, which does not accept YouTube downloaders):
+  - its panel downloads the video in the current tab as `.mp4` or `.mp3` in the highest
+    quality, with no subtitles, the video's own, or subtitles translated into English or one
+    of 60 more languages;
+  - a light bulb shows whether it is connected to `utmax-mcp`, and the panel shows the
+    progress and result of every job, also after it was closed;
+  - a file that is already there ends the job at once, with "Download again" next to it;
+  - a translated `.mp4` keeps the original track too, with the translation on by default;
+  - plain JavaScript with no packages and no build step; it does no work itself and stores no
+    keys.
+- A bridge in `utmax-mcp` for the extension: a small HTTP server on `127.0.0.1:47813` that
+  serves only browser extensions and refuses web pages. It starts and stops with the server.
+  When a second session starts, the first one keeps the port and the second takes it over
+  when the first ends.
+  - `UTMAX_EXTENSION=0` turns it off, and the server opens no port;
+  - `UTMAX_EXTENSION_PORT` moves it to another port.
+- Two MCP tools, `extension_next` and `extension_deliver`, through which the assistant
+  translates for the extension without an API key. Say *serve the utmax extension* to it: it
+  waits for work, translates each batch of lines with the library's own engine and answers it.
+  With `UTMAX_TRANSLATOR` set, the server translates for the extension by itself instead. A
+  track written by people in the target language is used without translating.
+
 ## 0.2.0 — not yet released
 
 The first beta: the newest AI models and Grok, translation inside the MCP server, quality

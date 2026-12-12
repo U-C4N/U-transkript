@@ -20,7 +20,12 @@ uv run ruff check .
 uv run ruff format --check .
 uv run mypy
 uv run pytest                 # offline; no network, keys or ffmpeg needed
+node --test "extension/tests/*.test.js"   # the Chrome extension; Node 22 or newer
 ```
+
+The Chrome extension in `extension/` is plain JavaScript with no packages and no build step,
+so Node's built-in test runner is all it needs. Before a change to the panel is done, go
+through [docs/extension-checklist.md](docs/extension-checklist.md) in Chrome.
 
 Some tests need more:
 

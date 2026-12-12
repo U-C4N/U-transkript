@@ -22,6 +22,8 @@ server lets Claude, Codex and other AI assistants use them too.
   for `.mp3`.
 - **A drop-in replacement** for youtube-transcript-api.
 - **An MCP server** for Claude, Codex and other AI assistants.
+- **A Chrome extension** that downloads the YouTube video in the current tab as `.mp4` or
+  `.mp3` with one click, with its own or translated subtitles, through the MCP server.
 
 ## Install
 
@@ -78,8 +80,9 @@ from utmax.compat import YouTubeTranscriptApi
 
 ## MCP server
 
-`utmax-mcp` gives an AI assistant six tools: `list_tracks`, `get_transcript`, `list_formats`,
-`list_videos`, `download` and `save_subtitles`. It needs no API key. Ask it to download a video
+`utmax-mcp` gives an AI assistant eight tools: `list_tracks`, `get_transcript`,
+`list_formats`, `list_videos`, `download` and `save_subtitles`, and `extension_next` and
+`extension_deliver` for the Chrome extension below. It needs no API key. Ask it to download a video
 and it starts at once, in the highest quality (as `.mp4`, or `.mkv` when only that holds the
 largest picture) with subtitles in the spoken language; say
 "medium quality" (at most 720p), "low quality" (at most 360p), a resolution, a file type or
@@ -154,6 +157,8 @@ Any MCP client that starts stdio servers can run the same command, or `utmax-mcp
 | `UTMAX_FFMPEG` | `ffmpeg` on `PATH` | the ffmpeg that makes `.mp3` files |
 | `UTMAX_TRANSLATOR` | none | a model the server translates subtitles with, such as `gemini=gemini-3.8-flash` |
 | `UTMAX_TRANSLATOR_EFFORT` | `low` | how long that model thinks: `low` is the fastest; `default` leaves it to the model |
+| `UTMAX_EXTENSION` | on | `0` turns off the bridge for the Chrome extension, and the server opens no port |
+| `UTMAX_EXTENSION_PORT` | `47813` | the port of that bridge, on `127.0.0.1` |
 
 Set them with `-e NAME=value` in Claude Code, `--env NAME=value` in Codex, or an `"env"` object
 in Claude Desktop.
@@ -173,6 +178,59 @@ Any provider works the same way: `grok=grok-4.7` with `[mcp,grok]` and `XAI_API_
 `openai=gpt-6-astra` with `[mcp,openai]` and `OPENAI_API_KEY`, or `claude=claude-opus-5-5`
 with `[mcp,claude]` and `ANTHROPIC_API_KEY`.
 
+## Chrome extension
+
+The extension downloads the YouTube video in the current tab as `.mp4` or `.mp3`, in the
+highest quality, with the video's own subtitles or with subtitles translated into one of 61
+languages. It does none of the work itself: it is a remote control for the `utmax-mcp` that
+your AI assistant already runs, and a light bulb in its panel is lit while it is connected to
+it. So it needs no API key, and the files go to the same folder as the `download` tool's.
+
+The Chrome Web Store does not accept YouTube downloaders, so the extension is not there; you
+load it from a clone of this repository. It needs `utmax-mcp` 0.3.0 or newer, set up as above.
+
+1. Get the `extension` folder: `git clone https://github.com/U-C4N/U-transkript`, or download
+   the repository as a ZIP and unpack it.
+2. Open `chrome://extensions` and turn on "Developer mode" (top right).
+3. Click "Load unpacked" and pick the `extension` folder.
+4. Pin utmax to the toolbar from the puzzle-piece menu.
+
+Chrome runs the extension from that folder, so keep it; after a `git pull`, click the reload
+arrow on the extension's card. If Chrome asks whether utmax may connect to apps and services
+on this device, allow it: that is how the panel reaches `utmax-mcp`.
+
+On a video page, click the utmax icon. The panel shows the video's title and lets you pick:
+
+- **Format:** MP4 or MP3.
+- **Subtitles:** none, the video's own (embedded in the `.mp4`, an `.srt` next to the `.mp3`),
+  or translated into a language from the list. A translated `.mp4` keeps the original track
+  too, with the translation on by default.
+- **Download**, or **Subtitles only**, which writes just the `.srt`.
+
+The panel shows the progress of every job, also after you close it and open it again, and the
+file's path when it is done. A file that is already there ends the job at once as "Already
+downloaded", with "Download again" next to it. The panel remembers your choices. While the bulb
+is off, everything is disabled: start your assistant, and it starts `utmax-mcp` with it.
+
+**Translations.** When the video has a track written by people in that language, it is used
+and nothing is translated. Otherwise the assistant translates, in your session, so say this to
+it once:
+
+> *serve the utmax extension*
+
+It then waits for work, translates each batch of lines and goes on until you tell it to stop.
+Until you say it, a translation job waits ("Waiting for the assistant") and the panel says the
+assistant is not listening; downloads without a translation do not wait. In Codex, the
+`tool_timeout_sec = 1800` above also covers the wait, which lasts up to 25 minutes per call.
+With `UTMAX_TRANSLATOR` set, the server translates at once instead, which is much faster for a
+long video, and you need not say anything.
+
+**The bridge.** The extension talks to `utmax-mcp` over HTTP on `127.0.0.1:47813`. The bridge
+listens on that loopback address only and serves only browser extensions: web pages are
+refused. When two sessions run `utmax-mcp`, the first one holds the port and the next one takes
+it over when the first ends. `UTMAX_EXTENSION=0` turns the bridge off, and
+`UTMAX_EXTENSION_PORT` moves it (set the same port under the panel's Settings).
+
 ## How it works
 
 The library has no runtime dependencies: it talks to YouTube with the standard library and
@@ -180,10 +238,15 @@ writes `.mp4`, `.mov`, `.m4a`, `.mkv` and `.webm` files with its own muxers. The
 only the AI providers' SDKs and the MCP SDK.
 
 ```
-+----------------------------------------------------------------------+
+                                                    +------------------+
+                                                    | Chrome extension |
+                                                    +--------+---------+
+                                           HTTP on 127.0.0.1 |
++------------------------------------------------------------v---------+
 | Interfaces   utmax (library)     utmax.compat          utmax.mcp     |
 |              fetch, translate,   youtube-transcript-   MCP server    |
-|              download, ...       api drop-in           [mcp] extra   |
+|              download, ...       api drop-in           and bridge,   |
+|                                                        [mcp] extra   |
 +-----------------------------------+----------------------------------+
                                     |
 +-----------------------------------v----------------------------------+

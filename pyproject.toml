@@ -60,8 +60,9 @@ path = "src/utmax/_version.py"
 packages = ["src/utmax"]
 
 [tool.hatch.build.targets.sdist]
-# scripts/ belongs here because tests load scripts/compat_manifest.py.
-include = ["/src", "/tests", "/scripts", "/README.md", "/CHANGELOG.md", "/LICENSE"]
+# scripts/ belongs here because tests load scripts/compat_manifest.py and
+# scripts/extension_icons.py; extension/ because tests/test_extension_files.py reads it.
+include = ["/src", "/tests", "/scripts", "/extension", "/README.md", "/CHANGELOG.md", "/LICENSE"]
 
 [tool.ruff]
 line-length = 100
