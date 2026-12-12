@@ -14,7 +14,7 @@ import { iconPaths } from "./lib/icons.js";
 import { REFRESH } from "./lib/messages.js";
 import { onPlayerPage } from "./lib/overlay.js";
 import { videoIdFromUrl } from "./lib/video.js";
-import { actionErrorText, COPY, languageLabel, viewModel } from "./lib/view.js";
+import { actionErrorText, COPY, followJobs, languageLabel, viewModel, watchPosted } from "./lib/view.js";
 
 const POLL_MS = 1000;
 const STATUS_TIMEOUT_MS = 3000;
@@ -25,7 +25,6 @@ const COPIED_MS = 1500;
 const STORAGE_KEY = "choices";
 const SEPARATOR = "──────────";
 const ENGLISH = { code: "en", name: "English", native: "English" };
-const ENDED = new Set(["done", "failed", "cancelled"]);
 
 const $ = (id) => document.getElementById(id);
 
@@ -253,13 +252,7 @@ function loadVideo(connected) {
 
 /** Whether a job of the tab's video ended (or left the board) since the last poll. */
 function jobEnded(status) {
-  const jobs = Array.isArray(status?.jobs) ? status.jobs : [];
-  const running = new Set(
-    jobs
-      .filter((job) => job.video_id === state.videoId && !ENDED.has(job.state))
-      .map((job) => job.id),
-  );
-  const ended = [...state.running].some((id) => !running.has(id));
+  const { running, ended } = followJobs(state.running, status?.jobs, state.videoId);
   state.running = running;
   return ended;
 }
@@ -349,7 +342,9 @@ async function refreshTab() {
 
 function post(body) {
   act(async () => {
-    await state.actions.addJob(body);
+    const job = await state.actions.addJob(body);
+    // Watched from now on: a job that shows a saved translation may end before the next poll.
+    state.running = watchPosted(state.running, job, state.videoId);
     wantSaved();
     if (body.subtitles === "translated") {
       await refreshTab();

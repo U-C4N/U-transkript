@@ -54,6 +54,7 @@ export const COPY = {
 };
 
 const RUNNING = new Set(["queued", "waiting_for_assistant", "translating", "downloading"]);
+const ENDED = new Set(["done", "failed", "cancelled"]);
 
 function sentence(error) {
   if (!error) {
@@ -105,6 +106,35 @@ function jobViews(jobs, videoId) {
     shown.unshift(newest);
   }
   return shown.map(jobView);
+}
+
+/**
+ * Follows the jobs of the tab's video, so the panel knows when to ask for its saved
+ * translations again. `watched` holds the IDs of the video's jobs that ran at the last poll
+ * and of the jobs the panel posted since. Gives `running`, the IDs of the video's jobs that run
+ * now (the next `watched`), and `ended`: whether a watched job ended or left the board.
+ */
+export function followJobs(watched, jobs, videoId) {
+  const running = new Set(
+    (Array.isArray(jobs) ? jobs : [])
+      .filter((job) => job?.video_id === videoId && !ENDED.has(job.state))
+      .map((job) => job.id),
+  );
+  const ended = [...watched].some((id) => !running.has(id));
+  return { running, ended };
+}
+
+/**
+ * `watched` with the job the panel posted, the answer of POST /v1/jobs, when it is a job of
+ * the tab's video. A job that shows a saved translation ends within milliseconds, before any
+ * poll sees it run, so it is watched from the moment it is posted.
+ */
+export function watchPosted(watched, job, videoId) {
+  const next = new Set(watched);
+  if (job?.video_id === videoId && typeof job.id === "string") {
+    next.add(job.id);
+  }
+  return next;
 }
 
 function translationLine(translation) {

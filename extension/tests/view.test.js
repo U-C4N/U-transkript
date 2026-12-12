@@ -3,7 +3,7 @@ import { test } from "node:test";
 
 import { DEFAULTS } from "../lib/choices.js";
 import { BridgeError } from "../lib/bridge.js";
-import { actionErrorText, COPY, viewModel } from "../lib/view.js";
+import { actionErrorText, COPY, followJobs, viewModel, watchPosted } from "../lib/view.js";
 
 const ID = "dQw4w9WgXcQ";
 const OTHER = "jNQXAC9IVRw";
@@ -473,4 +473,29 @@ test("a saved translation cannot be shown off a watch page or while not connecte
   assert.deepEqual(newer.saved, []);
   assert.equal(view({ saved: answer, videoId: null, video: null }).canShowSaved, false);
   assert.deepEqual(view({ saved: answer, videoId: null, video: null }).saved, []);
+});
+
+test("a job of the video that ran at the last poll and ended counts as ended", () => {
+  const first = followJobs(new Set(), [job({ id: "j1", state: "translating" })], ID);
+  assert.deepEqual([...first.running], ["j1"]);
+  assert.equal(first.ended, false);
+  const done = followJobs(first.running, [job({ id: "j1", state: "done" })], ID);
+  assert.equal(done.ended, true);
+  assert.deepEqual([...done.running], []);
+  // A job that left the board ended too; jobs of other videos are not followed.
+  assert.equal(followJobs(new Set(["j1"]), [], ID).ended, true);
+  const other = followJobs(new Set(), [job({ id: "j2", video_id: OTHER, state: "queued" })], ID);
+  assert.deepEqual([...other.running], []);
+  // Jobs that ended before the panel saw them run are not news.
+  assert.equal(followJobs(new Set(), [job({ id: "j3", state: "done" })], ID).ended, false);
+});
+
+test("a job the panel posted counts as ended even when it ended before the next poll", () => {
+  // A saved translation is shown within milliseconds: no poll sees its job run.
+  const watched = watchPosted(new Set(), job({ id: "j9", state: "queued" }), ID);
+  const { ended, running } = followJobs(watched, [job({ id: "j9", state: "done" })], ID);
+  assert.equal(ended, true);
+  assert.deepEqual([...running], []);
+  assert.deepEqual([...watchPosted(new Set(), job({ id: "j9", video_id: OTHER }), ID)], []);
+  assert.deepEqual([...watchPosted(new Set(["j1"]), null, ID)], ["j1"]);
 });
