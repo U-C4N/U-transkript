@@ -1,0 +1,613 @@
+"""The browser extension's jobs: downloads and subtitle files the extension asks for.
+
+A job downloads a video as ``.mp4`` or ``.mp3``, or writes its subtitles as an ``.srt``, with
+no subtitles, the video's own, or a translation. It reuses what the ``download`` and
+``save_subtitles`` tools use, so file names, the download folder, the default subtitle track and
+the error texts are the same as there.
+
+Two worker threads run the jobs, each one job at a time in order. A job with a translation goes
+to the translation thread first: it uses a track written by people in the target language when
+the video has one, else the server's translator (``UTMAX_TRANSLATOR``), else the assistant
+through the :class:`~utmax.mcp.assistant.WorkDesk`. Every other job, and every job whose
+translation is finished, goes to the file thread. So a job that waits for the assistant does not
+hold up the others.
+
+Jobs live in memory; the newest ``KEEP`` are kept. The board logs to ``utmax.mcp.jobs``.
+"""
+
+from __future__ import annotations
+
+import logging
+import queue
+import re
+import threading
+import uuid
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Literal, cast, get_args
+
+from utmax import Client, __version__
+from utmax.core.ids import parse_video_id
+from utmax.core.languages import english_name
+from utmax.errors import DownloadCancelled, InvalidOption, TranscriptsDisabled, UTMaxError
+from utmax.mcp.assistant import AssistantTranslator, WorkDesk
+from utmax.mcp.files import (
+    FOLDER_SUGGESTION,
+    Counter,
+    existing_download,
+    progress_message,
+    write_subtitles,
+)
+from utmax.models import Container, Progress, Track, TrackList, Transcript
+
+__all__ = ["KEEP", "PROTOCOL", "JobBoard", "ServerTranslate"]
+
+log = logging.getLogger("utmax.mcp.jobs")
+
+PROTOCOL = 1
+KEEP = 20
+ServerTranslate = Callable[[Transcript, str], Transcript]
+
+Output = Literal["mp4", "mp3", "subtitles"]
+Subtitles = Literal["none", "original", "translated"]
+State = Literal[
+    "queued", "waiting_for_assistant", "translating", "downloading", "done", "failed", "cancelled"
+]
+
+_OUTPUTS: tuple[str, ...] = get_args(Output)
+_SUBTITLES: tuple[str, ...] = get_args(Subtitles)
+_FINAL = frozenset({"done", "failed", "cancelled"})
+# A language code such as "tr", "pt-BR" or "zh-Hans", as the server's tools take it.
+_LANGUAGE_CODE = re.compile(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*")
+# Seconds close() waits for a worker thread to stop.
+_JOIN_TIMEOUT = 5.0
+_UNEXPECTED = {
+    "message": "The job failed unexpectedly.",
+    "suggestion": "Try again; if it keeps failing, restart your AI assistant and report the problem.",
+}
+
+
+@dataclass(eq=False)
+class _Job:
+    """One job and what its threads learned so far; the board's lock guards it."""
+
+    id: str
+    video_id: str
+    output: Output
+    subtitles: Subtitles
+    language: str | None
+    overwrite: bool
+    created_at: str
+    cancel: threading.Event = field(default_factory=threading.Event)
+    title: str | None = None
+    state: State = "queued"
+    progress: float | None = None
+    message: str | None = None
+    path: str | None = None
+    files: list[str] = field(default_factory=list)
+    skipped: bool = False
+    error: dict[str, str] | None = None
+    # Said when the job is done instead of "finished", such as that nothing was translated.
+    note: str | None = None
+    # Whether the skip check was made, by the first thread that took the job.
+    checked: bool = False
+    source: Transcript | None = None
+    translation: Transcript | None = None
+
+    @property
+    def final(self) -> bool:
+        return self.state in _FINAL
+
+    @property
+    def key(self) -> tuple[str, str, str, str | None]:
+        """What makes two jobs equal: the same video, output, subtitles and language."""
+        return (self.video_id, self.output, self.subtitles, self.language)
+
+    def as_json(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "video_id": self.video_id,
+            "title": self.title,
+            "output": self.output,
+            "subtitles": self.subtitles,
+            "language": self.language,
+            "state": self.state,
+            "progress": self.progress,
+            "message": self.message,
+            "path": self.path,
+            "files": list(self.files),
+            "skipped": self.skipped,
+            "error": None if self.error is None else dict(self.error),
+            "created_at": self.created_at,
+        }
+
+
+class JobBoard:
+    """The extension's jobs, their two worker threads, and the bridge's answers.
+
+    Args:
+        client: what downloads, fetches and translates.
+        directory: the download folder.
+        desk: where translation work waits for the assistant.
+        translator_name: the ``UTMAX_TRANSLATOR`` value, shown in the status.
+        server_translate: translates a transcript into a language on the server; when given,
+            the assistant is never asked.
+    """
+
+    def __init__(
+        self,
+        client: Client,
+        directory: Path,
+        desk: WorkDesk,
+        *,
+        translator_name: str | None = None,
+        server_translate: ServerTranslate | None = None,
+    ) -> None:
+        self._client = client
+        self._directory = directory
+        self._desk = desk
+        self._translator_name = translator_name
+        self._server_translate = server_translate
+        self._lock = threading.Lock()
+        self._jobs: dict[str, _Job] = {}  # oldest first
+        self._translations: queue.SimpleQueue[_Job | None] = queue.SimpleQueue()
+        self._files: queue.SimpleQueue[_Job | None] = queue.SimpleQueue()
+        self._threads: list[threading.Thread] = []
+
+    def start(self) -> None:
+        """Start the two worker threads; works again after :meth:`close`."""
+        with self._lock:
+            if self._threads:
+                return
+            self._threads = [
+                threading.Thread(
+                    target=self._work,
+                    args=(self._translations, self._translate),
+                    name="utmax-jobs-translations",
+                    daemon=True,
+                ),
+                threading.Thread(
+                    target=self._work,
+                    args=(self._files, self._write),
+                    name="utmax-jobs-files",
+                    daemon=True,
+                ),
+            ]
+            for thread in self._threads:
+                thread.start()
+
+    def close(self) -> None:
+        """Cancel every job that is not finished and stop the worker threads.
+
+        A download that runs stops and keeps its partial files; a translation that waits for
+        the assistant ends at once.
+        """
+        with self._lock:
+            for job in self._jobs.values():
+                self._cancel(job)
+            threads, self._threads = self._threads, []
+            # Jobs added from now on wait in new queues for the next start().
+            for jobs in (self._translations, self._files):
+                jobs.put(None)
+            self._translations = queue.SimpleQueue()
+            self._files = queue.SimpleQueue()
+        for thread in threads:
+            if thread is not threading.current_thread():
+                thread.join(_JOIN_TIMEOUT)
+
+    def status(self) -> dict[str, Any]:
+        """The ``GET /v1/status`` answer: the server, the translation, and the newest jobs."""
+        listening = self._desk.listening()
+        with self._lock:
+            jobs = [job.as_json() for job in reversed(self._jobs.values())][:KEEP]
+        return {
+            "name": "utmax",
+            "version": __version__,
+            "protocol": PROTOCOL,
+            "download_dir": str(self._directory),
+            "translation": {
+                "mode": "assistant" if self._server_translate is None else "server",
+                "model": self._translator_name,
+                "assistant_listening": listening,
+            },
+            "jobs": jobs,
+        }
+
+    def video(self, video: str) -> dict[str, Any]:
+        """The ``GET /v1/videos/{video_id}`` answer: the video and its subtitle tracks, which
+        are none for a video without subtitles.
+
+        Raises:
+            UTMaxError: the video ID is not valid, or YouTube did not answer.
+        """
+        video_id = parse_video_id(video)
+        try:
+            tracks = self._client.list_tracks(video_id)
+        except TranscriptsDisabled:
+            info = self._client.video_info(video_id)
+            listed: list[dict[str, Any]] = []
+        else:
+            info = tracks.video
+            listed = [
+                {
+                    "language_code": track.language_code,
+                    "language": track.language,
+                    "is_generated": track.is_generated,
+                }
+                for track in tracks
+            ]
+        return {
+            "video": {
+                "video_id": info.video_id,
+                "title": info.title,
+                "channel": info.channel,
+                "duration_seconds": info.duration,
+            },
+            "tracks": listed,
+        }
+
+    def add(self, request: Mapping[str, Any]) -> dict[str, Any]:
+        """Make the job ``request`` asks for (``video``, ``output``, ``subtitles``,
+        ``language``, ``overwrite``); an equal job that is not finished is answered instead.
+
+        Raises:
+            InvalidOption: a field is missing or not one of its values.
+            InvalidVideoId: ``video`` holds no video ID.
+        """
+        video_id, output, subtitles, language, overwrite = _validate(request)
+        with self._lock:
+            for job in self._jobs.values():
+                if not job.final and job.key == (video_id, output, subtitles, language):
+                    return job.as_json()
+            job = _Job(
+                id=uuid.uuid4().hex,
+                video_id=video_id,
+                output=output,
+                subtitles=subtitles,
+                language=language,
+                overwrite=overwrite,
+                created_at=datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z"),
+            )
+            self._jobs[job.id] = job
+            self._forget_old()
+            log.debug("job %s is %s", job.id, job.state)
+            (self._translations if subtitles == "translated" else self._files).put(job)
+            return job.as_json()
+
+    def cancel(self, job_id: str) -> dict[str, Any]:
+        """Cancel the job ``job_id`` unless it is finished; the job.
+
+        Raises:
+            KeyError: there is no such job.
+        """
+        with self._lock:
+            job = self._jobs[job_id]
+            self._cancel(job)
+            return job.as_json()
+
+    # The worker threads.
+
+    def _work(self, jobs: queue.SimpleQueue[_Job | None], run: Callable[[_Job], None]) -> None:
+        """Run the jobs of ``jobs`` one at a time until it hands out ``None``."""
+        while True:
+            job = jobs.get()
+            if job is None:
+                return
+            with self._lock:
+                if job.final:
+                    continue
+            try:
+                run(job)
+            except Exception as error:
+                self._fail(job, error)
+
+    def _translate(self, job: _Job) -> None:
+        """The translation thread: the skip check, the source, then its translation."""
+        if job.output != "subtitles" and self._skipped(job, job.output):
+            return
+        self._update(job, message="fetching the subtitles")
+        tracks = self._client.list_tracks(job.video_id)
+        self._update(job, title=tracks.video.title)
+        source = tracks.find().fetch()
+        language = job.language or ""
+        written = _written_by_people(tracks, source, language)
+        if written is not None:
+            translation = written if isinstance(written, Transcript) else written.fetch()
+            name = english_name(language) or language
+            note = f"used the {name} subtitles written by people; nothing was translated"
+        elif self._server_translate is not None:
+            self._update(job, state="translating", message="translating")
+            translation = self._server_translate(source, language)
+            note = None
+        else:
+            translation = self._ask_assistant(job, source, language)
+            note = None
+        with self._lock:
+            if job.final:
+                return
+            job.source, job.translation, job.note = source, translation, note
+            self._set(job, "queued", progress=None, message="waiting for the download")
+            files = self._files
+        files.put(job)
+
+    def _ask_assistant(self, job: _Job, source: Transcript, language: str) -> Transcript:
+        """``source`` translated by the assistant, batch by batch through the desk."""
+        prepared = source.merge_sentences() if source.is_generated else source
+        total = sum(1 for segment in prepared if segment.text.strip())
+        self._update(job, state="waiting_for_assistant", message="waiting for the assistant")
+
+        def translated(done: int) -> None:
+            self._update(
+                job,
+                state="translating",
+                progress=done / total if total else None,
+                message=f"translating: {done} of {total} cues",
+            )
+
+        translator = AssistantTranslator(
+            self._desk,
+            job_id=job.id,
+            video_id=job.video_id,
+            title=job.title or job.video_id,
+            cues_total=total,
+            cancel=job.cancel,
+            on_taken=lambda: self._taken(job, total),
+            on_answered=translated,
+        )
+        return self._client.translate(prepared, language, model=translator, resegment=False)
+
+    def _taken(self, job: _Job, total: int) -> None:
+        """The assistant took a batch of ``job``: it is translating."""
+        with self._lock:
+            if job.final or job.state == "translating":
+                return
+            self._set(job, "translating", progress=0.0, message=f"translating: 0 of {total} cues")
+
+    def _write(self, job: _Job) -> None:
+        """The file thread: the skip check unless made, then the file."""
+        if job.output != "subtitles" and not job.checked and self._skipped(job, job.output):
+            return
+        self._update(job, state="downloading", progress=None, message="starting")
+        if job.output == "subtitles":
+            transcript = job.translation or self._source(job)
+            path = str(write_subtitles(self._directory, transcript))
+            self._finish(job, path=path, files=[path])
+            return
+        chosen, shown = self._subtitles(job)
+        self._directory.mkdir(parents=True, exist_ok=True)
+        counter = Counter()
+        result = self._client.download(
+            job.video_id,
+            self._directory,
+            format=job.output,
+            quality="best",
+            subtitles=chosen,
+            subtitle_mode="embed",
+            default_subtitle=shown,
+            # The skip check kept a finished download; what is left in the way is a subtitle
+            # file of an earlier download, or the file to replace.
+            overwrite=True,
+            progress=lambda update: self._progress(job, counter, update),
+            cancel=job.cancel,
+        )
+        path = str(result.path)
+        self._finish(
+            job,
+            path=path,
+            files=[path, *(str(sidecar) for sidecar in result.sidecars)],
+            title=result.video.title,
+        )
+
+    def _subtitles(self, job: _Job) -> tuple[list[str | Transcript], str | None]:
+        """The subtitles of a media job and the track shown by default."""
+        if job.subtitles == "none":
+            return [], None
+        if job.subtitles == "original":
+            return [self._source(job)], None
+        source, translation = job.source, job.translation
+        assert source is not None
+        assert translation is not None
+        shown = translation.language_code if job.output == "mp4" else None
+        if translation is source:
+            return [source], shown
+        if job.output == "mp4":
+            # The original track stays; the translation is the one shown.
+            return [source, translation], shown
+        return [translation], None
+
+    def _source(self, job: _Job) -> Transcript:
+        """The spoken-language track of the job's video, written by people when there is one."""
+        if job.source is None:
+            self._update(job, message="fetching the subtitles")
+            tracks = self._client.list_tracks(job.video_id)
+            self._update(job, title=tracks.video.title)
+            job.source = tracks.find().fetch()
+        return job.source
+
+    def _skipped(self, job: _Job, kind: Container) -> bool:
+        """End ``job`` as skipped when its ``kind`` of file is in the download folder already."""
+        job.checked = True
+        if job.overwrite:
+            return False
+        existing = existing_download(self._directory, job.video_id, kind)
+        if existing is None:
+            return False
+        name = existing.name.removesuffix(f".{kind}").removesuffix(f" [{job.video_id}]")
+        path = str(existing)
+        self._finish(
+            job, path=path, files=[path], skipped=True, message="already downloaded", title=name
+        )
+        return True
+
+    def _progress(self, job: _Job, counter: Counter, update: Progress) -> None:
+        """Runs on a download thread: the share of the download and its phase in words."""
+        with self._lock:
+            if job.final:
+                return
+            counted = counter.count(update)
+            if counted is None:
+                return
+            done, total = counted
+            if total:
+                job.progress = min(done / total, 1.0)
+            job.message = progress_message(update)
+
+    # Changes of state; every one is logged at debug level.
+
+    def _update(
+        self,
+        job: _Job,
+        *,
+        state: State | None = None,
+        title: str | None = None,
+        **values: Any,
+    ) -> None:
+        """Change ``job`` unless it has ended."""
+        with self._lock:
+            if job.final:
+                return
+            if title and not job.title:
+                job.title = title
+            if state is not None:
+                self._set(job, state, **values)
+            else:
+                for name, value in values.items():
+                    setattr(job, name, value)
+
+    def _set(self, job: _Job, state: State, **values: Any) -> None:
+        """Move ``job`` to ``state``; lock held."""
+        for name, value in values.items():
+            setattr(job, name, value)
+        if job.state != state:
+            job.state = state
+            log.debug("job %s is %s", job.id, state)
+
+    def _finish(
+        self,
+        job: _Job,
+        *,
+        path: str,
+        files: list[str],
+        skipped: bool = False,
+        message: str | None = None,
+        title: str | None = None,
+    ) -> None:
+        with self._lock:
+            if job.final:
+                return
+            if title and not job.title:
+                job.title = title
+            self._set(
+                job,
+                "done",
+                progress=1.0,
+                message=message or job.note or "finished",
+                path=path,
+                files=files,
+                skipped=skipped,
+            )
+
+    def _fail(self, job: _Job, error: Exception) -> None:
+        """End ``job`` after ``error``: cancelled, or failed with what to do about it."""
+        if job.cancel.is_set() or isinstance(error, DownloadCancelled):
+            with self._lock:
+                self._cancel(job)
+            return
+        if isinstance(error, UTMaxError):
+            failure = {"message": error.message, "suggestion": error.suggestion}
+        elif isinstance(error, OSError):
+            failure = {"message": str(error), "suggestion": FOLDER_SUGGESTION}
+        else:
+            log.exception("an extension job failed unexpectedly: %s", job.id)
+            failure = dict(_UNEXPECTED)
+        with self._lock:
+            if not job.final:
+                self._set(job, "failed", progress=None, message="failed", error=failure)
+
+    def _cancel(self, job: _Job) -> None:
+        """Cancel ``job`` unless it has ended; lock held."""
+        if job.final:
+            return
+        job.cancel.set()
+        self._set(job, "cancelled", progress=None, message="cancelled")
+
+    def _forget_old(self) -> None:
+        """Forget the oldest finished jobs beyond ``KEEP``; lock held. Unfinished jobs stay, so
+        they can still be cancelled."""
+        excess = len(self._jobs) - KEEP
+        for job in [job for job in self._jobs.values() if job.final][: max(excess, 0)]:
+            del self._jobs[job.id]
+
+
+def _written_by_people(
+    tracks: TrackList, source: Transcript, language: str
+) -> Track | Transcript | None:
+    """A track written by people in ``language``: ``source`` itself when it is one, else
+    another of ``tracks``; ``None`` when the video has none."""
+    name = english_name(language)
+    if name is None:
+        return None
+    if not source.is_generated and english_name(source.language_code) == name:
+        return source
+    for track in tracks.manual:
+        if english_name(track.language_code) == name:
+            return track
+    return None
+
+
+def _validate(
+    request: Mapping[str, Any],
+) -> tuple[str, Output, Subtitles, str | None, bool]:
+    """The fields of a job request, checked."""
+    video = request.get("video")
+    if not isinstance(video, str):
+        raise InvalidOption(
+            "A job needs its video, as a YouTube URL or video ID.",
+            suggestion='Send "video" as a string, such as the URL of the YouTube tab.',
+        )
+    video_id = parse_video_id(video)
+    output = request.get("output")
+    if output not in _OUTPUTS:
+        raise InvalidOption(
+            f"output must be mp4, mp3 or subtitles, not {output!r}.",
+            suggestion='Send "output" as "mp4", "mp3" or "subtitles".',
+        )
+    subtitles = request.get("subtitles")
+    if subtitles not in _SUBTITLES:
+        raise InvalidOption(
+            f"subtitles must be none, original or translated, not {subtitles!r}.",
+            suggestion='Send "subtitles" as "none", "original" or "translated".',
+        )
+    if output == "subtitles" and subtitles == "none":
+        raise InvalidOption(
+            'A "subtitles" job needs subtitles: "original" or "translated", not "none".',
+            suggestion='Choose the video\'s own subtitles or a translation for "Subtitles only".',
+        )
+    language = request.get("language")
+    if language is not None and not (
+        isinstance(language, str) and _LANGUAGE_CODE.fullmatch(language)
+    ):
+        raise InvalidOption(
+            f'language must be a language code such as "tr" or "pt-BR", not {language!r}.',
+            suggestion="Pick the language from the extension's list.",
+        )
+    if subtitles == "translated" and language is None:
+        raise InvalidOption(
+            "A translation needs its language.",
+            suggestion='Send "language" with "translated", such as "tr".',
+        )
+    overwrite = request.get("overwrite", False)
+    if not isinstance(overwrite, bool):
+        raise InvalidOption(
+            f"overwrite must be true or false, not {overwrite!r}.",
+            suggestion='Send "overwrite" as true or false, or leave it out.',
+        )
+    return (
+        video_id,
+        cast(Output, output),
+        cast(Subtitles, subtitles),
+        language if subtitles == "translated" else None,
+        overwrite,
+    )

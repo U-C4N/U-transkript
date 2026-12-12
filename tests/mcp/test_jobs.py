@@ -1,0 +1,685 @@
+"""The extension's jobs: what each one writes, its states on the way, and how it ends."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from tests.helpers.downloads import FakeFFmpegRuns, FakeYouTube, read_movie
+from tests.helpers.fake_translator import FakeTranslator
+from tests.helpers.fake_transport import json_response
+from tests.helpers.youtube import VIDEO_ID, json3_payload
+from utmax import Client, __version__
+from utmax.core.media.progressive import Track
+from utmax.errors import DownloadCancelled, InvalidOption, InvalidVideoId, TranscriptsDisabled
+from utmax.mcp.assistant import Work, WorkDesk, WorkGone
+from utmax.mcp.files import FOLDER_SUGGESTION
+from utmax.mcp.jobs import KEEP, PROTOCOL, JobBoard
+from utmax.models import Transcript
+from utmax.transport import HttpRequest, HttpResponse
+
+TITLE = "Rick Astley - Never Gonna Give You Up (Official Video)"
+NAME = f"{TITLE} [{VIDEO_ID}]"
+MODEL = "gemini=gemini-3.8-flash"
+FINAL = ("done", "failed", "cancelled")
+JOB_KEYS = {
+    "id",
+    "video_id",
+    "title",
+    "output",
+    "subtitles",
+    "language",
+    "state",
+    "progress",
+    "message",
+    "path",
+    "files",
+    "skipped",
+    "error",
+    "created_at",
+}
+
+
+class LongCaptions(FakeYouTube):
+    """A fake YouTube whose English track has ``cues`` cues, enough for two batches; they all
+    fall within the four seconds of the fake video, so an mp4 keeps every one."""
+
+    def __init__(self, cues: int = 150, **options: Any) -> None:
+        super().__init__(**options)
+        self.payload = json3_payload(*((i * 25, 20, f"Line {i}") for i in range(cues)))
+
+    def send(self, request: HttpRequest) -> HttpResponse:
+        if "lang=en&fmt=json3" in request.url:
+            return json_response(self.payload)
+        return super().send(request)
+
+
+class Downloads(Client):
+    """A client whose downloads can be held until they are cancelled, or fail once."""
+
+    def __init__(self, youtube: FakeYouTube, *, hold: bool = False, fail: bool = False) -> None:
+        super().__init__(transport=youtube)
+        self.hold = hold
+        self.fail = fail
+        self.started = threading.Event()
+
+    def download(self, video: str, path: Any, **options: Any) -> Any:
+        self.started.set()
+        if self.fail:
+            self.fail = False
+            raise RuntimeError("something nobody expected")
+        if self.hold:
+            if not options["cancel"].wait(10):
+                raise AssertionError("the download was never cancelled")
+            raise DownloadCancelled("Stopped.")
+        return super().download(video, path, **options)
+
+
+@pytest.fixture
+def boards() -> Iterator[list[JobBoard]]:
+    made: list[JobBoard] = []
+    yield made
+    for board in made:
+        board.close()
+
+
+@pytest.fixture(autouse=True)
+def job_log(caplog: pytest.LogCaptureFixture) -> pytest.LogCaptureFixture:
+    caplog.set_level(logging.DEBUG, logger="utmax.mcp.jobs")
+    return caplog
+
+
+def board_for(
+    boards: list[JobBoard],
+    client: Client,
+    directory: Path,
+    desk: WorkDesk | None = None,
+    *,
+    start: bool = True,
+    **options: Any,
+) -> JobBoard:
+    board = JobBoard(client, directory, desk or WorkDesk(), **options)
+    boards.append(board)
+    if start:
+        board.start()
+    return board
+
+
+def job_of(board: JobBoard, job_id: str) -> dict[str, Any]:
+    (job,) = [job for job in board.status()["jobs"] if job["id"] == job_id]
+    return job
+
+
+def wait_for(board: JobBoard, job_id: str, *states: str, timeout: float = 10.0) -> dict[str, Any]:
+    """The job once it is in one of ``states`` (by default a final one)."""
+    wanted = states or FINAL
+    deadline = time.monotonic() + timeout
+    while True:
+        job = job_of(board, job_id)
+        if job["state"] in wanted:
+            return job
+        if time.monotonic() > deadline:
+            raise AssertionError(f"the job is still {job['state']}: {job}")
+        time.sleep(0.005)
+
+
+def states_of(caplog: pytest.LogCaptureFixture, job_id: str) -> list[str]:
+    """Every state the job went through, from the board's debug log."""
+    return [
+        str(record.args[1])
+        for record in caplog.records
+        if record.name == "utmax.mcp.jobs"
+        and isinstance(record.args, tuple)
+        and len(record.args) == 2
+        and record.args[0] == job_id
+    ]
+
+
+def take(desk: WorkDesk, timeout: float = 10.0) -> Work:
+    work = desk.take(timeout)
+    assert work is not None
+    return work
+
+
+def upper(work: Work) -> list[dict[str, Any]]:
+    return [{"id": item["id"], "text": item["text"].upper()} for item in work.request["items"]]
+
+
+def subtitle_tracks(path: Path) -> list[Track]:
+    return list(read_movie(path).tracks[2:])
+
+
+def texts(path: Path, track: Track) -> list[str]:
+    """The cue texts of an embedded tx3g track."""
+    data = path.read_bytes()
+    found = []
+    for sample in track.samples:
+        raw = data[sample.offset : sample.offset + sample.size]
+        length = int.from_bytes(raw[:2], "big")
+        if length:
+            found.append(raw[2 : 2 + length].decode("utf-8"))
+    return found
+
+
+def server_translate(client: Client, translator: FakeTranslator) -> Any:
+    def translate(source: Transcript, language: str) -> Transcript:
+        return client.translate(source, language, model=translator)
+
+    return translate
+
+
+def test_an_mp4_job_downloads_the_best_mp4_without_subtitles(
+    tmp_path: Path, boards: list[JobBoard], job_log: pytest.LogCaptureFixture
+) -> None:
+    board = board_for(boards, Client(transport=FakeYouTube()), tmp_path)
+
+    job = board.add({"video": f"https://youtu.be/{VIDEO_ID}", "output": "mp4", "subtitles": "none"})
+    assert set(job) == JOB_KEYS
+    assert (job["state"], job["video_id"], job["language"]) == ("queued", VIDEO_ID, None)
+    done = wait_for(board, job["id"])
+
+    path = tmp_path / f"{NAME}.mp4"
+    assert done["state"] == "done", done
+    assert done["path"] == str(path)
+    assert done["files"] == [str(path)]
+    assert done["skipped"] is False
+    assert done["progress"] == 1.0
+    assert done["title"] == TITLE
+    assert done["error"] is None
+    assert subtitle_tracks(path) == []
+    assert "downloading" in states_of(job_log, job["id"])
+
+
+def test_the_videos_own_subtitles_are_embedded_in_the_mp4(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    board = board_for(boards, Client(transport=FakeYouTube()), tmp_path)
+
+    job = board.add({"video": VIDEO_ID, "output": "mp4", "subtitles": "original"})
+    done = wait_for(board, job["id"])
+
+    assert done["state"] == "done", done
+    tracks = subtitle_tracks(Path(done["path"]))
+    assert [track.extended_language for track in tracks] == ["en"]
+
+
+def test_an_mp3_job_writes_the_subtitles_next_to_it(tmp_path: Path, boards: list[JobBoard]) -> None:
+    youtube = FakeYouTube()
+    client = Client(transport=youtube)
+    client._downloads = FakeFFmpegRuns().service(youtube)
+    board = board_for(boards, client, tmp_path)
+
+    job = board.add({"video": VIDEO_ID, "output": "mp3", "subtitles": "original"})
+    done = wait_for(board, job["id"])
+
+    assert done["state"] == "done", done
+    assert done["files"] == [str(tmp_path / f"{NAME}.mp3"), str(tmp_path / f"{NAME}.en.srt")]
+    assert all(Path(file).is_file() for file in done["files"])
+    assert done["path"] == done["files"][0]
+
+
+def test_a_subtitles_job_writes_an_srt_and_never_skips(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    youtube = FakeYouTube()
+    board = board_for(boards, Client(transport=youtube), tmp_path)
+
+    first = wait_for(
+        board, board.add({"video": VIDEO_ID, "output": "subtitles", "subtitles": "original"})["id"]
+    )
+    second = wait_for(
+        board, board.add({"video": VIDEO_ID, "output": "subtitles", "subtitles": "original"})["id"]
+    )
+
+    srt = tmp_path / f"{NAME}.en.srt"
+    assert first["state"] == "done", first
+    assert (first["path"], first["files"]) == (str(srt), [str(srt)])
+    assert "We're no strangers to love" in srt.read_text(encoding="utf-8")
+    assert second["id"] != first["id"]
+    assert (second["state"], second["skipped"]) == ("done", False)
+    assert youtube.media.requests == []
+
+
+def test_a_file_that_is_there_ends_the_job_as_skipped_before_translating(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    existing = tmp_path / f"{NAME}.mp4"
+    existing.write_bytes(b"a finished download")
+    youtube = FakeYouTube()
+    desk = WorkDesk()
+    board = board_for(boards, Client(transport=youtube), tmp_path, desk)
+
+    job = board.add(
+        {"video": VIDEO_ID, "output": "mp4", "subtitles": "translated", "language": "tr"}
+    )
+    done = wait_for(board, job["id"])
+
+    assert (done["state"], done["skipped"], done["message"]) == ("done", True, "already downloaded")
+    assert (done["path"], done["files"]) == (str(existing), [str(existing)])
+    assert desk.pending() == 0
+    assert desk.take(0.05) is None
+    assert youtube.media.requests == []
+    assert existing.read_bytes() == b"a finished download"
+
+
+def test_overwrite_downloads_again(tmp_path: Path, boards: list[JobBoard]) -> None:
+    existing = tmp_path / f"{NAME}.mp4"
+    existing.write_bytes(b"a finished download")
+    board = board_for(boards, Client(transport=FakeYouTube()), tmp_path)
+
+    job = board.add({"video": VIDEO_ID, "output": "mp4", "subtitles": "none", "overwrite": True})
+    done = wait_for(board, job["id"])
+
+    assert (done["state"], done["skipped"], done["path"]) == ("done", False, str(existing))
+    assert existing.read_bytes() != b"a finished download"
+
+
+def test_a_translation_by_the_server_translator(
+    tmp_path: Path, boards: list[JobBoard], job_log: pytest.LogCaptureFixture
+) -> None:
+    client = Client(transport=FakeYouTube())
+    translator = FakeTranslator(name=MODEL)
+    desk = WorkDesk()
+    board = board_for(
+        boards,
+        client,
+        tmp_path,
+        desk,
+        translator_name=MODEL,
+        server_translate=server_translate(client, translator),
+    )
+
+    job = board.add(
+        {"video": VIDEO_ID, "output": "mp4", "subtitles": "translated", "language": "tr"}
+    )
+    done = wait_for(board, job["id"])
+
+    assert done["state"] == "done", done
+    tracks = subtitle_tracks(Path(done["path"]))
+    assert [(track.extended_language, track.flags & 1) for track in tracks] == [
+        ("en", 0),
+        ("tr", 1),
+    ]
+    assert translator.requests
+    assert desk.take(0.05) is None
+    assert "translating" in states_of(job_log, job["id"])
+    assert "waiting_for_assistant" not in states_of(job_log, job["id"])
+
+
+def test_a_translation_by_the_assistant(
+    tmp_path: Path, boards: list[JobBoard], job_log: pytest.LogCaptureFixture
+) -> None:
+    desk = WorkDesk()
+    board = board_for(boards, Client(transport=LongCaptions(150)), tmp_path, desk)
+
+    job = board.add(
+        {"video": VIDEO_ID, "output": "mp4", "subtitles": "translated", "language": "tr"}
+    )
+    waiting = wait_for(board, job["id"], "waiting_for_assistant")
+    assert waiting["title"] == TITLE
+    first = take(desk)
+    assert (first.job_id, first.video_id, first.title) == (job["id"], VIDEO_ID, TITLE)
+    assert (first.cues_done, first.cues_total) == (0, 150)
+    assert first.request["target_language"]["code"] == "tr"
+    assert job_of(board, job["id"])["state"] == "translating"
+    desk.answer(first.work_id, upper(first))
+    second = take(desk)
+    halfway = job_of(board, job["id"])
+    assert halfway["state"] == "translating"
+    assert 0 < halfway["progress"] < 1
+    assert halfway["message"] == f"translating: {second.cues_done} of 150 cues"
+    desk.answer(second.work_id, upper(second))
+    done = wait_for(board, job["id"])
+
+    assert done["state"] == "done", done
+    path = Path(done["path"])
+    english, turkish = subtitle_tracks(path)
+    assert [english.extended_language, turkish.extended_language] == ["en", "tr"]
+    assert turkish.flags & 1
+    assert texts(path, turkish) == [f"LINE {i}" for i in range(150)]
+    assert states_of(job_log, job["id"]) == [
+        "queued",
+        "waiting_for_assistant",
+        "translating",
+        "queued",
+        "downloading",
+        "done",
+    ]
+
+
+def test_a_track_written_by_people_in_the_target_language_is_used(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    desk = WorkDesk()
+    board = board_for(boards, Client(transport=FakeYouTube()), tmp_path, desk)
+
+    job = board.add(
+        {"video": VIDEO_ID, "output": "subtitles", "subtitles": "translated", "language": "de"}
+    )
+    done = wait_for(board, job["id"])
+
+    assert done["state"] == "done", done
+    assert done["message"].endswith("nothing was translated")
+    assert done["path"] == str(tmp_path / f"{NAME}.de-DE.srt")
+    assert "Wir sind keine Fremden" in Path(done["path"]).read_text(encoding="utf-8")
+    assert desk.take(0.05) is None
+
+
+def test_translating_into_the_videos_own_language_uses_its_track(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    desk = WorkDesk()
+    board = board_for(boards, Client(transport=FakeYouTube()), tmp_path, desk)
+
+    job = board.add(
+        {"video": VIDEO_ID, "output": "mp4", "subtitles": "translated", "language": "en"}
+    )
+    done = wait_for(board, job["id"])
+
+    assert done["state"] == "done", done
+    assert done["message"].endswith("nothing was translated")
+    tracks = subtitle_tracks(Path(done["path"]))
+    assert [(track.extended_language, track.flags & 1) for track in tracks] == [("en", 1)]
+    assert desk.take(0.05) is None
+
+
+def test_a_video_without_subtitles_fails_with_the_librarys_message(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    with pytest.raises(TranscriptsDisabled) as expected:
+        Client(transport=FakeYouTube(captions=False)).fetch(VIDEO_ID)
+    board = board_for(boards, Client(transport=FakeYouTube(captions=False)), tmp_path)
+
+    job = board.add(
+        {"video": VIDEO_ID, "output": "mp4", "subtitles": "translated", "language": "tr"}
+    )
+    failed = wait_for(board, job["id"])
+
+    assert failed["state"] == "failed"
+    assert failed["error"] == {
+        "message": expected.value.message,
+        "suggestion": expected.value.suggestion,
+    }
+    assert failed["path"] is None
+
+
+def test_cancel_in_every_state(tmp_path: Path, boards: list[JobBoard]) -> None:
+    youtube = LongCaptions(150)
+    client = Downloads(youtube, hold=True)
+    desk = WorkDesk()
+    idle = board_for(boards, client, tmp_path, desk, start=False)
+    queued = idle.add({"video": VIDEO_ID, "output": "mp4", "subtitles": "none"})
+    assert idle.cancel(queued["id"])["state"] == "cancelled"
+    idle.start()
+    assert desk.pending() == 0
+
+    waiting = idle.add(
+        {"video": VIDEO_ID, "output": "mp3", "subtitles": "translated", "language": "tr"}
+    )
+    wait_for(idle, waiting["id"], "waiting_for_assistant")
+    assert idle.cancel(waiting["id"])["state"] == "cancelled"
+    assert desk.take(0.05) is None
+
+    translating = idle.add(
+        {"video": VIDEO_ID, "output": "mp4", "subtitles": "translated", "language": "tr"}
+    )
+    work = take(desk)
+    assert job_of(idle, translating["id"])["state"] == "translating"
+    assert idle.cancel(translating["id"])["state"] == "cancelled"
+    with pytest.raises(WorkGone):
+        desk.answer(work.work_id, upper(work))
+
+    downloading = idle.add({"video": VIDEO_ID, "output": "mp3", "subtitles": "none"})
+    wait_for(idle, downloading["id"], "downloading")
+    assert client.started.wait(10)
+    cancelled = idle.cancel(downloading["id"])
+    assert (cancelled["state"], cancelled["message"]) == ("cancelled", "cancelled")
+
+    client.hold = False
+    finished = wait_for(
+        idle, idle.add({"video": VIDEO_ID, "output": "subtitles", "subtitles": "original"})["id"]
+    )
+    assert finished["state"] == "done", finished
+    assert idle.cancel(finished["id"])["state"] == "done"
+    for job in (queued, waiting, translating, downloading):
+        assert job_of(idle, job["id"])["state"] == "cancelled"
+    with pytest.raises(KeyError):
+        idle.cancel("no such job")
+
+
+def test_a_waiting_translation_does_not_hold_up_other_jobs(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    desk = WorkDesk()
+    board = board_for(boards, Client(transport=FakeYouTube()), tmp_path, desk)
+
+    waiting = board.add(
+        {"video": VIDEO_ID, "output": "mp4", "subtitles": "translated", "language": "tr"}
+    )
+    wait_for(board, waiting["id"], "waiting_for_assistant")
+    other = board.add({"video": VIDEO_ID, "output": "subtitles", "subtitles": "original"})
+    media = board.add({"video": VIDEO_ID, "output": "mp4", "subtitles": "none"})
+
+    assert wait_for(board, other["id"])["state"] == "done"
+    assert wait_for(board, media["id"])["state"] == "done"
+    assert job_of(board, waiting["id"])["state"] == "waiting_for_assistant"
+    assert desk.pending() == 1
+
+
+def test_a_second_equal_job_is_the_first_one(tmp_path: Path, boards: list[JobBoard]) -> None:
+    board = board_for(boards, Client(transport=FakeYouTube()), tmp_path, start=False)
+    request = {"video": VIDEO_ID, "output": "subtitles", "subtitles": "original"}
+
+    first = board.add(request)
+    again = board.add({**request, "video": f"https://www.youtube.com/watch?v={VIDEO_ID}"})
+    other = board.add({**request, "subtitles": "translated", "language": "tr"})
+    board.start()
+    wait_for(board, first["id"])
+    later = board.add(request)
+
+    assert again["id"] == first["id"]
+    assert other["id"] != first["id"]
+    assert later["id"] != first["id"]
+    assert len(board.status()["jobs"]) == 3
+
+
+@pytest.mark.parametrize(
+    ("request_", "error", "words"),
+    [
+        ({"output": "mp4", "subtitles": "none"}, InvalidOption, "video"),
+        ({"video": 42, "output": "mp4", "subtitles": "none"}, InvalidOption, "video"),
+        (
+            {"video": "not a video", "output": "mp4", "subtitles": "none"},
+            InvalidVideoId,
+            "video ID",
+        ),
+        ({"video": VIDEO_ID, "output": "mkv", "subtitles": "none"}, InvalidOption, "output"),
+        ({"video": VIDEO_ID, "subtitles": "none"}, InvalidOption, "output"),
+        ({"video": VIDEO_ID, "output": "mp4", "subtitles": "all"}, InvalidOption, "subtitles"),
+        ({"video": VIDEO_ID, "output": "mp4"}, InvalidOption, "subtitles"),
+        (
+            {"video": VIDEO_ID, "output": "mp4", "subtitles": "translated"},
+            InvalidOption,
+            "language",
+        ),
+        (
+            {"video": VIDEO_ID, "output": "mp4", "subtitles": "translated", "language": "../x"},
+            InvalidOption,
+            "language",
+        ),
+        (
+            {"video": VIDEO_ID, "output": "mp4", "subtitles": "translated", "language": 7},
+            InvalidOption,
+            "language",
+        ),
+        (
+            {"video": VIDEO_ID, "output": "mp4", "subtitles": "none", "overwrite": "yes"},
+            InvalidOption,
+            "overwrite",
+        ),
+        (
+            {"video": VIDEO_ID, "output": "subtitles", "subtitles": "none"},
+            InvalidOption,
+            "needs subtitles",
+        ),
+    ],
+)
+def test_bad_requests_are_refused(
+    tmp_path: Path,
+    boards: list[JobBoard],
+    request_: dict[str, Any],
+    error: type[Exception],
+    words: str,
+) -> None:
+    youtube = FakeYouTube()
+    board = board_for(boards, Client(transport=youtube), tmp_path)
+
+    with pytest.raises(error, match=words):
+        board.add(request_)
+
+    assert board.status()["jobs"] == []
+    assert youtube.api.requests == []
+
+
+def test_only_the_newest_twenty_jobs_are_kept(tmp_path: Path, boards: list[JobBoard]) -> None:
+    board = board_for(boards, Client(transport=FakeYouTube()), tmp_path, start=False)
+    languages = ["de", "fr", "es", "it", "ja", "ko", "nl", "pl", "pt", "ru", "sv"]
+    requests = [
+        {"video": VIDEO_ID, "output": output, "subtitles": "translated", "language": code}
+        for code in languages
+        for output in ("mp4", "mp3")
+    ]
+    made = [board.add(request) for request in requests[: KEEP + 1]]
+
+    shown = [job["id"] for job in board.status()["jobs"]]
+    assert shown == [job["id"] for job in reversed(made)][:KEEP]
+    oldest = made[0]["id"]
+    assert board.cancel(oldest)["state"] == "cancelled"  # unfinished jobs are never forgotten
+    board.add({"video": VIDEO_ID, "output": "mp4", "subtitles": "none"})
+    with pytest.raises(KeyError):
+        board.cancel(oldest)
+
+
+def test_status_and_video(tmp_path: Path, boards: list[JobBoard]) -> None:
+    client = Client(transport=FakeYouTube())
+    board = board_for(boards, client, tmp_path, start=False)
+    status = board.status()
+    assert status == {
+        "name": "utmax",
+        "version": __version__,
+        "protocol": PROTOCOL,
+        "download_dir": str(tmp_path),
+        "translation": {"mode": "assistant", "model": None, "assistant_listening": False},
+        "jobs": [],
+    }
+    assert PROTOCOL == 1
+
+    serving = board_for(
+        boards,
+        client,
+        tmp_path,
+        start=False,
+        translator_name=MODEL,
+        server_translate=server_translate(client, FakeTranslator(name=MODEL)),
+    )
+    assert serving.status()["translation"] == {
+        "mode": "server",
+        "model": MODEL,
+        "assistant_listening": False,
+    }
+
+    video = board.video(f"https://youtu.be/{VIDEO_ID}")
+    assert video["video"] == {
+        "video_id": VIDEO_ID,
+        "title": TITLE,
+        "channel": "Rick Astley",
+        "duration_seconds": 213.0,
+    }
+    assert video["tracks"][:3] == [
+        {"language_code": "en", "language": "English", "is_generated": False},
+        {"language_code": "en", "language": "English (auto-generated)", "is_generated": True},
+        {"language_code": "de-DE", "language": "German (Germany)", "is_generated": False},
+    ]
+    silent = board_for(boards, Client(transport=FakeYouTube(captions=False)), tmp_path)
+    assert silent.video(VIDEO_ID)["tracks"] == []
+    assert silent.video(VIDEO_ID)["video"]["title"] == TITLE
+    with pytest.raises(InvalidVideoId):
+        board.video("not a video")
+
+
+def test_the_status_says_when_the_assistant_listens(tmp_path: Path, boards: list[JobBoard]) -> None:
+    desk = WorkDesk()
+    board = board_for(boards, Client(transport=FakeYouTube()), tmp_path, desk, start=False)
+    assert desk.take(0.01) is None
+    assert board.status()["translation"]["assistant_listening"] is True
+
+
+def test_an_unwritable_folder_fails_with_the_folder_suggestion(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    blocked = tmp_path / "file.txt"
+    blocked.write_text("not a folder", encoding="utf-8")
+    board = board_for(boards, Client(transport=FakeYouTube()), blocked)
+
+    media = wait_for(
+        board, board.add({"video": VIDEO_ID, "output": "mp4", "subtitles": "none"})["id"]
+    )
+    srt = wait_for(
+        board, board.add({"video": VIDEO_ID, "output": "subtitles", "subtitles": "original"})["id"]
+    )
+
+    for job in (media, srt):
+        assert job["state"] == "failed"
+        assert "file.txt" in job["error"]["message"]
+        assert job["error"]["suggestion"] == FOLDER_SUGGESTION
+
+
+def test_an_unexpected_error_fails_the_job_and_the_worker_goes_on(
+    tmp_path: Path, boards: list[JobBoard], job_log: pytest.LogCaptureFixture
+) -> None:
+    board = board_for(boards, Downloads(FakeYouTube(), fail=True), tmp_path)
+
+    failed = wait_for(
+        board, board.add({"video": VIDEO_ID, "output": "mp4", "subtitles": "none"})["id"]
+    )
+    after = wait_for(
+        board, board.add({"video": VIDEO_ID, "output": "mp4", "subtitles": "none"})["id"]
+    )
+
+    assert failed["state"] == "failed"
+    assert "something nobody expected" not in failed["error"]["message"]
+    assert failed["error"]["suggestion"]
+    assert after["state"] == "done", after
+    logged = [record for record in job_log.records if record.exc_info is not None]
+    assert logged
+    assert logged[0].levelno == logging.ERROR
+    assert logged[0].exc_info is not None
+    assert logged[0].exc_info[0] is RuntimeError
+
+
+def test_close_cancels_what_runs_and_start_works_again(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    desk = WorkDesk()
+    board = board_for(boards, Client(transport=FakeYouTube()), tmp_path, desk)
+    waiting = board.add(
+        {"video": VIDEO_ID, "output": "mp4", "subtitles": "translated", "language": "tr"}
+    )
+    wait_for(board, waiting["id"], "waiting_for_assistant")
+
+    board.close()
+    assert job_of(board, waiting["id"])["state"] == "cancelled"
+    assert desk.take(0.05) is None
+    late = board.add({"video": VIDEO_ID, "output": "subtitles", "subtitles": "original"})
+    assert job_of(board, late["id"])["state"] == "queued"
+    board.start()
+
+    assert wait_for(board, late["id"])["state"] == "done"
+    board.close()
+    board.close()  # closing twice is harmless
