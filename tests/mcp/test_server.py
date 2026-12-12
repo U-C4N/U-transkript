@@ -26,6 +26,8 @@ TOOLS = [
     "list_videos",
     "download",
     "save_subtitles",
+    "extension_next",
+    "extension_deliver",
 ]
 PLAYLIST = "PLFgquLnL59alCl_2TQvOiD5Vgm1hCaGSI"
 
@@ -57,7 +59,7 @@ def error_text(result: CallToolResult) -> str:
     return " ".join(block.text for block in result.content if block.type == "text")
 
 
-def test_the_server_offers_six_tools() -> None:
+def test_the_server_offers_eight_tools() -> None:
     offered = tools(build_server(Client(transport=FakeTransport()), Config()))
 
     assert list(offered) == TOOLS
@@ -147,7 +149,7 @@ def test_tool_arguments_are_described_and_bounded() -> None:
     assert save["properties"]["format"]["enum"] == ["srt", "vtt"]
 
 
-def test_only_download_and_save_subtitles_change_anything() -> None:
+def test_only_the_file_tools_and_the_extension_tools_change_anything() -> None:
     offered = tools(build_server(Client(transport=FakeTransport()), Config()))
 
     hints = {
@@ -160,7 +162,13 @@ def test_only_download_and_save_subtitles_change_anything() -> None:
         "list_videos": True,
         "download": False,
         "save_subtitles": False,
+        "extension_next": False,
+        "extension_deliver": False,
     }
+    for name in ("extension_next", "extension_deliver"):
+        annotations = offered[name].annotations
+        assert annotations is not None
+        assert (annotations.open_world_hint, annotations.destructive_hint) == (False, False)
 
 
 def test_list_tracks() -> None:
@@ -383,6 +391,7 @@ def test_the_server_reads_the_environment_by_default(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(mcp_server, "Client", fake_client)
     monkeypatch.setenv("UTMAX_PROXY", "http://proxy.test:8080")
+    monkeypatch.setenv("UTMAX_EXTENSION", "0")  # no test binds the default port
 
     server = build_server()
 

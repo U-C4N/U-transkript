@@ -13,6 +13,7 @@ from mcp import ClientSession, StdioServerParameters, stdio_client
 def test_a_stdio_client_lists_the_tools_and_gets_errors_as_text(tmp_path: Path) -> None:
     env = {k: v for k, v in os.environ.items() if not k.startswith(("COV_", "COVERAGE_"))}
     env["UTMAX_DOWNLOAD_DIR"] = str(tmp_path)
+    env["UTMAX_EXTENSION"] = "0"  # no test binds the default port
     parameters = StdioServerParameters(command=sys.executable, args=["-m", "utmax.mcp"], env=env)
 
     async def main() -> tuple[list[str], str, bool]:
@@ -40,6 +41,8 @@ def test_a_stdio_client_lists_the_tools_and_gets_errors_as_text(tmp_path: Path) 
         "list_videos",
         "download",
         "save_subtitles",
+        "extension_next",
+        "extension_deliver",
     ]
     assert is_error is True
     assert "Could not find a YouTube video ID in 'not a video ♪'." in text

@@ -81,7 +81,8 @@ def test_bad_settings_stop_the_server_at_startup() -> None:
 
 
 def test_the_assistant_is_told_to_let_the_server_translate_only_when_it_can() -> None:
-    assert mcp_server.instructions(None) == mcp_server.INSTRUCTIONS
+    plain = mcp_server.instructions(None)
+    assert plain == f"{mcp_server.INSTRUCTIONS} {mcp_server.EXTENSION_INSTRUCTIONS}"
     told = mcp_server.instructions(MODEL)
     assert told.startswith(mcp_server.INSTRUCTIONS)
     assert f"translates subtitles itself with {MODEL}" in told
