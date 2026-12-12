@@ -11,7 +11,6 @@ faster for long videos.
 
 from __future__ import annotations
 
-import glob
 import inspect
 import io
 import logging
@@ -34,11 +33,17 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from utmax import Client, Translator, __version__
-from utmax.core.filenames import default_filename, safe_name
 from utmax.core.ids import parse_video_id
 from utmax.core.streams import file_types, pick_video
 from utmax.errors import InvalidOption, ProviderAuthError, ProviderNotInstalled, UTMaxError
 from utmax.mcp.config import Config
+from utmax.mcp.files import (
+    FOLDER_SUGGESTION,
+    Counter,
+    existing_download,
+    progress_message,
+    write_subtitles,
+)
 from utmax.models import (
     CollectionKind,
     Container,
@@ -46,7 +51,6 @@ from utmax.models import (
     FormatList,
     FormatName,
     Progress,
-    ProgressPhase,
     Quality,
     SubtitleMode,
     Transcript,
@@ -566,7 +570,7 @@ async def download_file(
     The worker also looks for the file, so a folder that cannot be searched is a tool error
     like any other file system error. ``report`` receives ``(progress, total, message)`` on the
     event loop, like ``Context.report_progress``: one bar for the whole call that only fills
-    (see ``_Counter``). The download threads only queue their progress and never wait for the
+    (see :class:`utmax.mcp.files.Counter`). The download threads only queue their progress and never wait for the
     event loop; a task on the loop sends it in order, and all of it before the call returns.
     When the caller is cancelled, the download stops and keeps its partial files, so the next
     call resumes it.
@@ -585,7 +589,7 @@ async def download_file(
     def work() -> DownloadOut:
         candidates: tuple[Container, ...] = (format,) if format is not None else ("mp4", "mkv")
         for kind in () if overwrite else candidates:
-            existing = _existing_download(directory, video_id, kind)
+            existing = existing_download(directory, video_id, kind)
             if existing is not None:
                 return DownloadOut(
                     path=str(existing),
@@ -736,7 +740,7 @@ class _ProgressRelay:
     ) -> None:
         self._report = report
         self._cancel = cancel
-        self._counter = _Counter()
+        self._counter = Counter()
         self._pending: queue.SimpleQueue[tuple[float, float | None, str]] = queue.SimpleQueue()
         self._finished = anyio.Event()
         self._failed = False
@@ -747,7 +751,7 @@ class _ProgressRelay:
             return
         counted = self._counter.count(update)
         if counted is not None:
-            self._pending.put((*counted, _progress_message(update)))
+            self._pending.put((*counted, progress_message(update)))
 
     def finish(self) -> None:
         """The download has ended: :meth:`deliver` returns once the queue is empty."""
@@ -784,10 +788,7 @@ def tool_errors() -> Iterator[None]:
     except UTMaxError as error:
         raise ToolError(f"{error} Suggestion: {error.suggestion}") from error
     except OSError as error:
-        raise ToolError(
-            f"{error} Suggestion: check that UTMAX_DOWNLOAD_DIR names a folder the MCP server "
-            "can create and write to."
-        ) from error
+        raise ToolError(f"{error} Suggestion: {FOLDER_SUGGESTION}") from error
 
 
 def transcript_out(
@@ -906,10 +907,7 @@ def save_subtitle_file(
         )
         if translate_to is not None:
             (transcript,) = translate_on_server(client, translator, transcript, [translate_to])
-    directory.mkdir(parents=True, exist_ok=True)
-    language = safe_name(transcript.language_code) or "subtitles"
-    name = default_filename(transcript.video, f"{language}.{format}")
-    path = transcript.save(directory / name, format=format)
+    path = write_subtitles(directory, transcript, format)
     return SavedOut(
         path=str(path),
         video_id=transcript.video.video_id,
@@ -948,17 +946,6 @@ def _page(text: str, offset: int, max_chars: int | None) -> tuple[str, int | Non
     return text[offset:end], end
 
 
-def _existing_download(directory: Path, video_id: str, container: Container) -> Path | None:
-    """A finished download of ``video_id`` as ``container`` in ``directory``: utmax names it
-    ``"{title} [{video_id}].{ext}"``, or ``"{video_id}.{ext}"`` when nothing of the title is left
-    for a file name."""
-    if not directory.is_dir():
-        return None
-    named = directory.glob("* " + glob.escape(f"[{video_id}].{container}"))
-    plain = directory / f"{video_id}.{container}"
-    return min([*named, *([plain] if plain.is_file() else [])], default=None)
-
-
 def _bare_video(video_id: str) -> VideoInfo:
     """A video known only by its ID: enough for subtitles the download attaches to it."""
     return VideoInfo(video_id, "", "", "", 0.0, False)
@@ -983,57 +970,6 @@ def _video(info: VideoInfo) -> VideoOut:
         duration_seconds=info.duration,
         url=info.url,
     )
-
-
-def _progress_message(update: Progress) -> str:
-    if update.phase != "downloading":
-        return update.phase
-    done = f"{update.bytes_done / 1_000_000:.1f}"
-    if update.bytes_total is None:
-        return f"downloading: {done} MB"
-    return f"downloading: {done} of {update.bytes_total / 1_000_000:.1f} MB"
-
-
-class _Counter:
-    """Turns the progress of one download into one bar that only fills.
-
-    utmax counts every phase of a download from zero, but a client draws one bar for the call.
-    The download fills the first half of it and muxing, which writes about as many bytes again,
-    the second, so the total is twice the download's size from the first update that knows it;
-    converting to MP3 reports no amounts and keeps the bar at half until the file is finished.
-    MCP progress must grow with every notification: an update that would not move the bar on is
-    left out, except the first one of a phase, which is sent one byte further so the client
-    still learns of the phase.
-    """
-
-    def __init__(self) -> None:
-        self._size: int | None = None
-        self._sent: int | None = None
-        self._phase: ProgressPhase | None = None
-
-    def count(self, update: Progress) -> tuple[int, int | None] | None:
-        """``(progress, total)`` for ``update``, or ``None`` when it would not move the bar."""
-        if update.phase == "downloading" and update.bytes_total:
-            self._size = update.bytes_total
-        size = self._size
-        total = None if size is None else 2 * size
-        if update.phase == "downloading" or size is None:
-            done = update.bytes_done
-        elif update.phase == "finished":
-            done = 2 * size
-        elif update.phase == "muxing" and update.bytes_total:
-            done = size + update.bytes_done * size // update.bytes_total
-        else:
-            done = size
-        if total is not None:
-            done = min(done, total)
-        if self._sent is not None and done <= self._sent:
-            if update.phase == self._phase:
-                return None
-            done = self._sent + 1
-            total = None if total is None else max(total, done)
-        self._sent, self._phase = done, update.phase
-        return done, total
 
 
 _MEMORY_SIZE = 8

@@ -14,6 +14,11 @@
 - ``UTMAX_TRANSLATOR_EFFORT``: how long that model thinks: ``low`` (the default, fastest),
   ``medium``, ``high`` and, where the provider has them, ``xhigh`` or ``max``; ``default``
   leaves it to the model.
+- ``UTMAX_EXTENSION``: the bridge the utmax Chrome extension talks to, a small HTTP server on
+  ``127.0.0.1``. It is on when the variable is unset, empty, ``1``, ``true``, ``yes`` or ``on``,
+  and off, with no socket opened, for ``0``, ``false``, ``no`` or ``off`` (any case).
+- ``UTMAX_EXTENSION_PORT``: the bridge's port, from 1 to 65535; default 47813. The extension's
+  own port setting must match it.
 
 utmax itself reads ``UTMAX_FFMPEG`` (the ffmpeg for MP3 files).
 """
@@ -35,9 +40,18 @@ from utmax.providers import (
     OpenRouterTranslator,
 )
 
-__all__ = ["DEFAULT_TRANSLATOR_EFFORT", "Config", "default_download_dir"]
+__all__ = [
+    "DEFAULT_EXTENSION_PORT",
+    "DEFAULT_TRANSLATOR_EFFORT",
+    "Config",
+    "default_download_dir",
+]
 
 DEFAULT_TRANSLATOR_EFFORT = "low"
+DEFAULT_EXTENSION_PORT = 47813
+
+_ON = ("1", "true", "yes", "on")
+_OFF = ("0", "false", "no", "off")
 
 # The effort values each provider takes, from the translators' public classes.
 _EFFORTS = {
@@ -62,12 +76,15 @@ class Config:
     """What the tools need beyond their arguments; the model never chooses a path.
 
     The proxy stays out of the ``repr``, because its URL may hold a password.
+    ``extension_port`` is the port of the extension's bridge; ``None``, the default, means no
+    bridge, so a ``Config()`` made by hand opens no socket.
     """
 
     download_dir: Path = field(default_factory=default_download_dir)
     proxy: str | None = field(default=None, repr=False)
     translator: str | None = None
     translator_effort: str | None = DEFAULT_TRANSLATOR_EFFORT
+    extension_port: int | None = None
 
     @classmethod
     def from_env(cls, environ: Mapping[str, str] = os.environ) -> Config:
@@ -77,7 +94,9 @@ class Config:
 
         Raises:
             InvalidModelSpec: ``UTMAX_TRANSLATOR`` is not ``"provider=model-id"``.
-            InvalidOption: the provider does not take ``UTMAX_TRANSLATOR_EFFORT``.
+            InvalidOption: the provider does not take ``UTMAX_TRANSLATOR_EFFORT``;
+                ``UTMAX_EXTENSION`` is neither on nor off; ``UTMAX_EXTENSION_PORT`` is not a
+                port.
         """
 
         def value(name: str) -> str | None:
@@ -105,8 +124,33 @@ class Config:
             proxy=value("UTMAX_PROXY"),
             translator=translator,
             translator_effort=None if effort == "default" else effort,
+            extension_port=_extension_port(value("UTMAX_EXTENSION"), value("UTMAX_EXTENSION_PORT")),
         )
 
 
 def _folder(text: str) -> Path:
     return Path(os.path.expandvars(text)).expanduser().absolute()
+
+
+def _extension_port(switch: str | None, port: str | None) -> int | None:
+    """The bridge's port from ``UTMAX_EXTENSION`` and ``UTMAX_EXTENSION_PORT``, or ``None``
+    when the bridge is off."""
+    if switch is not None and switch.lower() not in _ON:
+        if switch.lower() in _OFF:
+            return None
+        raise InvalidOption(
+            f"UTMAX_EXTENSION must be on or off, not {switch!r}.",
+            suggestion="Set UTMAX_EXTENSION to 1 (the default) for the bridge, or to 0 for none.",
+        )
+    if port is None:
+        return DEFAULT_EXTENSION_PORT
+    number = int(port) if port.isascii() and port.isdecimal() else 0
+    if not 1 <= number <= 65535:
+        raise InvalidOption(
+            f"The bridge's port must be a number from 1 to 65535, not {port!r}.",
+            suggestion=(
+                f"Set UTMAX_EXTENSION_PORT to a free port, such as {DEFAULT_EXTENSION_PORT}, or "
+                "leave it unset."
+            ),
+        )
+    return number
