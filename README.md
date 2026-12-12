@@ -22,8 +22,10 @@ server lets Claude, Codex and other AI assistants use them too.
   for `.mp3`.
 - **A drop-in replacement** for youtube-transcript-api.
 - **An MCP server** for Claude, Codex and other AI assistants.
-- **A Chrome extension** that downloads the YouTube video in the current tab as `.mp4` or
-  `.mp3` with one click, with its own or translated subtitles, through the MCP server.
+- **A Chrome extension** for the YouTube video in the current tab: one click downloads it as
+  `.mp4` or `.mp3` with its own or translated subtitles, or shows translated subtitles on
+  YouTube's player while you watch. It works through the MCP server and saves every
+  translation, so you can pick it again later.
 
 ## Install
 
@@ -180,11 +182,18 @@ with `[mcp,claude]` and `ANTHROPIC_API_KEY`.
 
 ## Chrome extension
 
-The extension downloads the YouTube video in the current tab as `.mp4` or `.mp3`, in the
-highest quality, with the video's own subtitles or with subtitles translated into one of 61
-languages. It does none of the work itself: it is a remote control for the `utmax-mcp` that
-your AI assistant already runs, and a light bulb in its panel is lit while it is connected to
-it. So it needs no API key, and the files go to the same folder as the `download` tool's.
+The extension works on the YouTube video in the current tab:
+
+- it downloads the video as `.mp4` or `.mp3` in the highest quality, with the video's own
+  subtitles or with subtitles translated into one of 61 languages;
+- it shows translated subtitles on YouTube's own player while you watch, also while they are
+  still being translated;
+- it saves every translation as an `.srt` file, so when you open the video again you pick the
+  translation in the panel and it shows at once.
+
+It does none of the work itself: it is a remote control for the `utmax-mcp` that your AI
+assistant already runs, and a light bulb in its panel is lit while it is connected to it. So
+it needs no API key, and the files go to the same folder as the `download` tool's.
 
 The Chrome Web Store does not accept YouTube downloaders, so the extension is not there; you
 load it from a clone of this repository. It needs `utmax-mcp` 0.3.0 or newer, set up as above.
@@ -199,6 +208,14 @@ Chrome runs the extension from that folder, so keep it; after a `git pull`, clic
 arrow on the extension's card. If Chrome asks whether utmax may connect to apps and services
 on this device, allow it: that is how the panel reaches `utmax-mcp`.
 
+A clone can be ahead of the release on PyPI. To run the `utmax-mcp` of the same clone, so that
+it always matches the extension, start it with `uv run` instead of `uvx`, for example in
+Claude Code:
+
+```bash
+claude mcp add --scope user utmax -- uv run --directory /path/to/U-transkript --extra mcp utmax-mcp
+```
+
 On a video page, click the utmax icon. The panel shows the video's title and lets you pick:
 
 - **Format:** MP4 or MP3.
@@ -208,6 +225,8 @@ On a video page, click the utmax icon. The panel shows the video's title and let
 - **Download**, or **Subtitles only**, which writes just the `.srt`.
 - **Show on video**, which translates the subtitles into the chosen language and shows them on
   YouTube's player; the translation is saved, so it can be shown again later.
+- **Saved translations**, a row with one button per language the video is translated into
+  already: a click shows that translation on the player at once.
 
 The panel shows the progress of every job, also after you close it and open it again, and the
 file's path when it is done. A file that is already there ends the job at once as "Already
