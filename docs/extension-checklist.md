@@ -109,6 +109,28 @@ branch.
   this branch, "Show on video" says that utmax-mcp is older than the extension and to restart
   the assistant.
 
+## Saved translations
+
+- [ ] **Saved when made:** "Show on video" with "Translate to" Turkish, the assistant
+  listening: when the job is done, `translations/{title} [{id}].tr.srt` is in the download
+  folder, and the panel shows "Saved translations" with the button "Turkish (Türkçe)" pressed;
+  its tooltip is the file's path. A video with no saved translation shows no such row.
+- [ ] **After a restart:** quit the assistant and start it again (do not say *serve the utmax
+  extension*), open the video again: the Turkish lines show on the player without a click, and
+  the panel lists Turkish. "Download" or "Subtitles only" with "Translate to" Turkish asks the
+  assistant nothing; the job says it used the saved translation.
+- [ ] **Picking a translation:** with two languages saved for one video, the one shown last is
+  pressed; a click on the other shows its lines on the player at once, presses it, turns on
+  "Show translated subtitles on the video" when it was off, and changes no other choice. Off a
+  watch page, such as a Short, the buttons are disabled.
+- [ ] **Translated once:** "Show on video" in a language that is saved ends at once with "used
+  the saved translation", and the assistant is asked nothing. A track written by people in the
+  target language is used and not saved.
+- [ ] **Deleting a file:** delete a saved file and restart the assistant; opening the panel on
+  the video no longer lists that language, and "Show on video" in it translates again.
+- [ ] **A folder that cannot be written:** with `UTMAX_DOWNLOAD_DIR` on a read-only folder, a
+  translation still shows on the player and the job ends done; nothing is listed.
+
 ## Sessions and safety
 
 - [ ] **A second session:** a second assistant session starts its own `utmax-mcp`. The panel

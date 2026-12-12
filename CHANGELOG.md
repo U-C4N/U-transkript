@@ -29,6 +29,12 @@ or translated subtitles, through the MCP server your assistant already runs.
     www.youtube.com, which Chrome asks for when it is reloaded. Lines show on watch pages, not
     on Shorts. The panel asks for a YouTube tab that was open before the extension was loaded
     to be reloaded, and says when the running `utmax-mcp` is older than the extension;
+  - every translation that is made is saved as `{title} [{video_id}].{language}.srt` in the
+    folder `translations` inside the download folder, one file per video and language, so it
+    survives a restart of the assistant. The panel lists the saved translations of the tab's
+    video under "Saved translations", one button per language with the one showing marked,
+    and a click shows that translation on the player at once, without translating. A video
+    opened again shows the translation that showed last, and deleting a file forgets it;
   - plain JavaScript with no packages and no build step; it does no work itself and stores no
     keys.
 - A bridge in `utmax-mcp` for the extension: a small HTTP server on `127.0.0.1:47813` that
@@ -41,8 +47,12 @@ or translated subtitles, through the MCP server your assistant already runs.
     `GET /v1/videos/{video_id}/subtitles` answers the translated lines to show on the player,
     also those of a translation that is half done;
   - a job that needs a translation uses the whole translation an earlier job of the same video
-    and language made, while that job is among the last 20 the server remembers, and asks the
-    assistant nothing ("used the translation made earlier").
+    and language made ("used the translation made earlier"), or else the saved one ("used the
+    saved translation"), and asks the assistant nothing: a language that is saved is not
+    translated again, also after a restart;
+  - `GET /v1/videos/{video_id}/translations` lists the saved translations of a video, the one
+    used last first, and the language that shows on the player; when no job of the video has
+    lines, `GET /v1/videos/{video_id}/subtitles` answers the saved translation used last.
 - Two MCP tools, `extension_next` and `extension_deliver`, through which the assistant
   translates for the extension without an API key. Say *serve the utmax extension* to it: it
   waits for work, translates each batch of lines with the library's own engine and answers it.

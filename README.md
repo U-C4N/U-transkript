@@ -152,7 +152,7 @@ Any MCP client that starts stdio servers can run the same command, or `utmax-mcp
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `UTMAX_DOWNLOAD_DIR` | `~/Downloads/utmax` | where `download` saves files |
+| `UTMAX_DOWNLOAD_DIR` | `~/Downloads/utmax` | where `download` saves files, and the extension's translations in its folder `translations` |
 | `UTMAX_PROXY` | none | an `http://[user:password@]host:port` proxy for YouTube |
 | `UTMAX_FFMPEG` | `ffmpeg` on `PATH` | the ffmpeg that makes `.mp3` files |
 | `UTMAX_TRANSLATOR` | none | a model the server translates subtitles with, such as `gemini=gemini-3.8-flash` |
@@ -207,7 +207,7 @@ On a video page, click the utmax icon. The panel shows the video's title and let
   too, with the translation on by default.
 - **Download**, or **Subtitles only**, which writes just the `.srt`.
 - **Show on video**, which translates the subtitles into the chosen language and shows them on
-  YouTube's player, without writing a file.
+  YouTube's player; the translation is saved, so it can be shown again later.
 
 The panel shows the progress of every job, also after you close it and open it again, and the
 file's path when it is done. A file that is already there ends the job at once as "Already
@@ -237,18 +237,29 @@ the whole translations of the last 10 videos, so they show again while `utmax-mc
 running. Lines show on watch pages (`youtube.com/watch` and `/live/`), not on Shorts, where
 "Show on video" is disabled.
 
-A translation is made once per video and language: a job that needs one uses the whole
-translation an earlier job of the same video and language made, while that job is among the
-last 20 the server remembers, and asks the assistant nothing ("used the translation made
-earlier"). So "Download" after "Show on video", or the other way round, finishes without the
-assistant.
-
 For this the extension reads YouTube's pages: when you reload it after an update, Chrome asks
 whether utmax may read and change your data on www.youtube.com; allow it, or the button does
 nothing. Reload the YouTube tabs that were open once, so the new extension reaches them; the
 panel says so when "Show on video" cannot reach the tab. Restart your assistant too, so it
 starts the new `utmax-mcp`: an older one refuses "Show on video", and the panel says that it is
 older than the extension.
+
+**Saved translations.** Every translation that is made is saved as a subtitle file in the
+folder `translations` inside the download folder (`~/Downloads/utmax/translations`, or under
+`UTMAX_DOWNLOAD_DIR`), named like the other subtitle files,
+`{title} [{video_id}].{language}.srt`, one file per video and language. It stays there when
+the assistant restarts. When you open the video again, the panel lists its saved translations
+under "Saved translations", one button per language, such as "Turkish (Türkçe)", with the one
+that shows on the player marked; hover over a button to see its file. A click shows that
+translation on the player at once: nothing is translated, so the assistant need not be
+listening. A video you open again shows the translation that showed last. Delete a file to
+forget its translation. An older `utmax-mcp` saves nothing, and the panel lists nothing.
+
+A translation is made once per video and language: a job that needs one uses the whole
+translation an earlier job of the same video and language made ("used the translation made
+earlier") or the saved one ("used the saved translation"), and asks the assistant nothing. So
+"Download", "Subtitles only" and "Show on video" in a language that is translated already, in
+any order and also after a restart, finish without the assistant.
 
 **The bridge.** The extension talks to `utmax-mcp` over HTTP on `127.0.0.1:47813`. The bridge
 listens on that loopback address only and serves only browser extensions: web pages are
