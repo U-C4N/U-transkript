@@ -555,3 +555,56 @@ and run at the same time; the JSON of spec section 5.8 is the contract between t
 - [ ] Every gate of Task 10 passes.
 - [ ] A live check: a `player` job through a real `utmax-mcp`, the lines after the first batch and at the end from `GET /v1/videos/{id}/subtitles`.
 - [ ] By hand in Chrome: the checklist's new lines.
+
+---
+
+## Addendum: saved translations (spec section 5.9)
+
+Added after Tasks 11 to 13 were built and tried by hand. Tasks 14 and 15 touch disjoint files
+and run at the same time; the JSON of spec section 5.9 is the contract between them.
+
+### Task 14: Saved translations, on the server
+
+**Files:**
+- Create: `src/utmax/mcp/translations.py`, `tests/mcp/test_translations.py`
+- Modify: `src/utmax/mcp/jobs.py`, `src/utmax/mcp/bridge.py`
+- Test: `tests/mcp/test_jobs.py`, `tests/mcp/test_bridge.py`, `tests/mcp/test_extension_tools.py`
+
+**Interfaces:**
+- `utmax.mcp.translations`: `FOLDER = "translations"`; `Saved`, a frozen dataclass with `language: str`, `path: Path` and `used_at: float` (the file's modification time); `TranslationStore(directory: Path)`, where `directory` is the download folder:
+  - `save(translation: Transcript) -> Path | None` writes with `write_subtitles` into `directory / FOLDER` and removes the other saved files of that video and language; when the folder cannot be written it logs a warning to `utmax.mcp.translations` and returns `None`;
+  - `saved(video_id: str) -> list[Saved]`, used last first, empty when the folder is missing;
+  - `load(video_id: str, language: str) -> Transcript | None`: `None` when it is not saved, has no cue or cannot be read; its `video` holds the video ID and the title of the file name, its `translator` is `"utmax"`;
+  - `touch(video_id: str, language: str) -> None` marks it as used last and does nothing when it is not saved.
+- `JobBoard` makes its store from its `directory`, so no caller changes. `JobBoard.translations(video: str) -> dict[str, Any]` is the answer of spec 5.9 and raises as `JobBoard.video` does for a video ID that is not valid. `Board.translations` joins the bridge's protocol and `GET /v1/videos/{video_id}/translations` its routes.
+- The note `used the saved translation`.
+- The module keeps to `tests/mcp/test_package.py`: utmax's public API and `utmax.core` only.
+
+**Tests, each failing first:**
+- the store: a saved translation is listed and loads with the same lines and times (to the millisecond); saving the same video and language again under another title leaves one file; two languages are listed used last first, and `touch` moves one to the front (the tests set the modification times with `os.utime`, never by sleeping); a file without a cue and a missing folder give nothing; a file of a video whose ID differs only by case is not listed; a language that does not match the language-code pattern is not listed; a folder that cannot be written gives `None` and a warning;
+- jobs: a translation made by the fake translator, and one made through the desk, is in `translations/`; one written by people or already in the target language is not; a save that fails does not fail the job;
+- jobs on a new board with the same folder and a translator that fails when called: `player` ends `done` with `used the saved translation` and the client was asked for no tracks; "subtitles" and `.mp3` write the saved lines; `.mp4` gets the original track and the saved translation;
+- a `player` job marks its saved translation as used last, also when the translation came from the board;
+- `subtitles()` with no job answers the saved translation used last (`job_id` null, `complete` true); with a job that has lines it answers the job; `translations()` lists them used last first with `showing`, and is empty with `showing` null for a video with none;
+- the bridge: the new route answers the board's JSON, refuses what the other routes refuse, 400 for a video ID that is not valid, 405 for POST;
+- end to end in `test_extension_tools.py`: after a translation through `extension_next` and `extension_deliver`, a second server on the same folder answers the lines and lists the translation.
+
+### Task 15: Saved translations, in the extension
+
+**Files:**
+- Modify: `extension/lib/bridge.js`, `extension/lib/view.js`, `extension/popup.html`, `extension/popup.js`, `extension/popup.css`, their tests in `extension/tests/`, `README.md`, `CHANGELOG.md`, `docs/extension-checklist.md`
+
+**Interfaces:**
+- `lib/bridge.js`: `translations(videoId)` on the bridge object: the answer of spec 5.9; `null` for 404.
+- `lib/view.js`: `COPY.saved = "Saved translations"`; `viewModel` takes `saved` (the route's answer, or null) and `languages` (the language list) and gives `saved`, an array of `{language, label, showing, path}` in the route's order, and `canShowSaved` (connected and `playerPage === true`). `label` is `"Turkish (Türkçe)"` from the list, or the code.
+- Element id: `saved` for the row, hidden without translations; each button carries `data-language`, `title` (the path) and `aria-pressed`.
+- A click posts the job of spec 5.9 through the same path as "Show on video", so its errors and the "Reload this YouTube tab" notice read the same.
+
+**Tests:** `translations()` with a fake `fetch` (the path, 404, a failure); the view model (no answer, an empty list, two translations with one showing, a language that is not in the list, `canShowSaved` off a watch page and while not connected); the syntax test still passes. The manifest does not change.
+
+### Task 16: Review and gates
+
+- [ ] A fresh reviewer reads Tasks 14 and 15 against spec 5.9, with the contract between `bridge.py` and `bridge.js`, what a file name from YouTube's titles can hold, and what happens to a job when the folder is read-only or a file is deleted while the server runs.
+- [ ] Every gate of Task 10 passes.
+- [ ] A live check: a `player` job through a real `utmax-mcp`, the server stopped and started again on the same folder, then `GET /v1/videos/{id}/translations` lists the translation, a `player` job ends at once with `used the saved translation`, and `GET /v1/videos/{id}/subtitles` answers every line.
+- [ ] By hand in Chrome: the checklist's new lines.

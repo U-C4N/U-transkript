@@ -399,6 +399,93 @@ checklist gains those checks.
 **Risk.** YouTube can change its page. The script finds the player by `#movie_player`, then
 by `.html5-video-player`, and does nothing when neither is there.
 
+### 5.9 Saved translations
+
+Added after section 5.8 was tried by hand. The maintainer had the assistant translate a
+54-minute video (1430 lines) for the player and asked whether the translation was downloaded:
+he wants to see it when he opens the video again, and to pick it. In section 5.8 a
+translation lives in the server's memory, which ends with the assistant's session, and in the
+browser, for 10 videos and one language each, and nothing lists it.
+
+**What the user sees.** Every translation that is made is saved as a subtitle file in the
+folder `translations` inside the download folder, named like the other subtitle files
+(`{title} [{video_id}].{language}.srt`). The panel lists the saved translations of the tab's
+video under "Saved translations", one button per language, such as "Turkish (Türkçe)", with
+the one that shows on the player marked. A click shows that translation on the player at
+once: nothing is translated and the assistant is not needed. A video that is opened again
+shows the translation that showed last. "Download", "Subtitles only" and "Show on video" with
+a saved language use the saved translation.
+
+**Approaches.** Keeping more in the browser and listing that (lost with the browser's data,
+one browser, no file); a JSON store in a data folder (exact, but not a file the user can
+use); subtitle files in the download folder (chosen: the user has real `.srt` files, the
+store needs no format of its own, and deleting a file forgets the translation).
+
+**The server.**
+
+- A translation made by a translator (the assistant or the server's model) is saved when it
+  is whole, before the job goes on: `write_subtitles` into `<download folder>/translations`.
+  Tracks from YouTube that a job uses instead of a translation (written by people, or already
+  in the target language) are not saved. Another saved file of the same video and language is
+  removed, so there is one file per video and language, also after the video's title
+  changed. A translation that cannot be saved is logged, and the job goes on.
+- The saved translations of a video are the files in that folder named
+  `{anything} [{video_id}].{language}.srt` or `{video_id}.{language}.srt`, where `language`
+  matches the server's language-code pattern. The video ID is compared exactly, also on file
+  systems that ignore case. The translation used last is the file modified last.
+- A job that needs a translation looks on the board first (section 5.8), then among the saved
+  translations, and uses the saved one with the note `used the saved translation`. It then
+  asks YouTube only for what its file needs: a `player` job asks nothing, and an `.mp4`
+  fetches the original track it keeps. A saved file without a cue, or one that cannot be
+  read, counts as not saved. The loaded translation's `translator` is `"utmax"` (who made it
+  is not in the file), and a job that asks YouTube nothing has the title of the file name.
+- A `player` job still has no `path`: the saved file belongs to the store, not to the job.
+  A `player` job that ends `done` with a translation that is saved marks it as used last
+  (it sets the file's modification time to now), whether the translation came from the file
+  or from the board or was just made.
+- `GET /v1/videos/{video_id}/subtitles` answers as in section 5.8 from the jobs on the board.
+  When no job of the video has lines, it answers the saved translation used last: `job_id`
+  null, its `language`, `complete` true, and `pending` as before.
+- `GET /v1/videos/{video_id}/translations` answers what the panel lists:
+
+  ```json
+  {"video_id": "M7lc1UVf-VE", "showing": "tr",
+   "translations": [{"language": "tr",
+                     "path": "C:\\Users\\me\\Downloads\\utmax\\translations\\Title [M7lc1UVf-VE].tr.srt"}]}
+  ```
+
+  `translations` holds the saved translations of the video, the one used last first.
+  `showing` is the `language` that `GET /v1/videos/{video_id}/subtitles` answers at this
+  moment, or null. The route reads file names only and asks YouTube nothing. A video ID that
+  is not valid answers 400. The protocol number stays 1: an older server answers 404, which
+  the extension takes as "no saved translations".
+
+**The extension.**
+
+- The bridge client gains `translations(videoId)`: the answer, or null for 404.
+- The panel asks for the saved translations when it opens on a video, after a job it posted,
+  and when a job of that video ends. With at least one it shows the row "Saved
+  translations": one button per translation, labelled with the language's name from the
+  language list (the code when the list does not have it), the path as its tooltip, and
+  pressed (`aria-pressed`) when it is the one showing. Without any the row is hidden.
+- A click posts `{video, output: "player", subtitles: "translated", language}`, turns the
+  checkbox "Show translated subtitles on the video" on and tells the tab's content script,
+  as "Show on video" does. It changes none of the other choices. The buttons are enabled
+  while the panel is connected and the tab is a watch page on www.youtube.com; they do not
+  need the video's tracks.
+- The content script and the service worker stay as they are: they ask
+  `GET /v1/videos/{video_id}/subtitles`, which now answers saved translations too. What the
+  browser keeps (section 5.8) still shows a translation while `utmax-mcp` is not running.
+
+**Testing.** The store by itself in a temporary folder: saving, replacing a file that has
+another title, listing, the order by use, loading, a file without cues, and a video ID that
+differs only by case. The jobs: a translation is saved; a new board on the same folder uses
+it for `player`, "subtitles" and `.mp3` without a translator and for `.mp4` with the original
+track; YouTube's tracks are not saved. The two routes. In Node: the bridge client's new call
+and what the panel lists. The tests set modification times themselves and never sleep. By
+hand: the checklist gains translating, restarting the assistant, opening the video again and
+picking the translation.
+
 ## 6. Repository, documentation, release
 
 - The work happens on the local branch `m14-chrome-extension`. Nothing is pushed or merged
@@ -446,8 +533,10 @@ by `.html5-video-player`, and does nothing when neither is there.
 Waking the assistant without it listening (Claude Code channels, or `claude -p` as a
 translator); YouTube's own machine translation (`youtube_translation`) as an instant choice
 when no assistant listens; downloading while the translation is written; a quality picker;
-styling the subtitles on the player (size, place, colours); pinning the extension's ID; a zip
-of the extension in GitHub releases; Firefox.
+styling the subtitles on the player (size, place, colours); a list of every saved translation,
+across videos; saving the translations the assistant passes to `download` and
+`save_subtitles`; removing a saved translation from the panel; pinning the extension's ID; a
+zip of the extension in GitHub releases; Firefox.
 
 ## 10. Calls made by the designer
 
@@ -471,6 +560,11 @@ were made while writing the design and are his to overturn:
   video" is its own button and writes no file; every translation of the video shows on the
   player, the newest first; half-done translations show; the 10 videos shown last are kept
   in the browser; a translation that is on the board is used again.
+- Section 5.9, after the maintainer asked whether the translation was downloaded and said he
+  must see it and pick it when he opens the video again: translations are saved as `.srt`
+  files in `translations` inside the download folder; the panel lists those of the tab's
+  video and a click shows one; the translation used last shows by itself; only translations
+  that were made are saved, not YouTube's tracks.
 
 ## 11. Left to the builder
 
