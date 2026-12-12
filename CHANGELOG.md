@@ -47,7 +47,8 @@ or translated subtitles, through the MCP server your assistant already runs.
   translates for the extension without an API key. Say *serve the utmax extension* to it: it
   waits for work, translates each batch of lines with the library's own engine and answers it.
   With `UTMAX_TRANSLATOR` set, the server translates for the extension by itself instead. A
-  track written by people in the target language is used without translating.
+  track written by people in the target language is used without translating, and so is the
+  video's own track when it is in the target language already, even auto-generated.
 
 ## 0.2.0 — not yet released
 

@@ -215,8 +215,9 @@ downloaded", with "Download again" next to it. The panel remembers your choices.
 is off, everything is disabled: start your assistant, and it starts `utmax-mcp` with it.
 
 **Translations.** When the video has a track written by people in that language, it is used
-and nothing is translated. Otherwise the assistant translates, in your session, so say this to
-it once:
+and nothing is translated; so is the video's own track, even auto-generated, when it is in
+that language already. Otherwise the assistant translates, in your session, so say this to it
+once:
 
 > *serve the utmax extension*
 

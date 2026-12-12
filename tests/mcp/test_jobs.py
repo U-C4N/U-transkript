@@ -27,6 +27,7 @@ from utmax.transport import HttpRequest, HttpResponse
 TITLE = "Rick Astley - Never Gonna Give You Up (Official Video)"
 NAME = f"{TITLE} [{VIDEO_ID}]"
 MODEL = "gemini=gemini-3.8-flash"
+ALREADY_IN_ENGLISH = "the subtitles are already in English; nothing was translated"
 FINAL = ("done", "failed", "cancelled")
 JOB_KEYS = {
     "id",
@@ -414,6 +415,67 @@ def test_translating_into_the_videos_own_language_uses_its_track(
     tracks = subtitle_tracks(Path(done["path"]))
     assert [(track.extended_language, track.flags & 1) for track in tracks] == [("en", 1)]
     assert desk.take(0.05) is None
+
+
+def test_an_mp4_in_the_language_of_its_auto_generated_track_gets_that_track_once(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    desk = WorkDesk()
+    board = board_for(boards, Client(transport=GeneratedCaptions(2)), tmp_path, desk)
+
+    job = board.add(
+        {"video": VIDEO_ID, "output": "mp4", "subtitles": "translated", "language": "en"}
+    )
+    done = wait_for(board, job["id"])
+
+    assert done["state"] == "done", done
+    assert done["message"] == ALREADY_IN_ENGLISH
+    tracks = subtitle_tracks(Path(done["path"]))
+    assert [(track.extended_language, track.flags & 1) for track in tracks] == [("en", 1)]
+    assert desk.take(0.05) is None
+
+
+@pytest.mark.parametrize("output", ["subtitles", "mp3"])
+def test_a_regional_variant_of_the_tracks_language_is_the_same_language(
+    tmp_path: Path, boards: list[JobBoard], output: str
+) -> None:
+    youtube = GeneratedCaptions(2)
+    client = Client(transport=youtube)
+    client._downloads = FakeFFmpegRuns().service(youtube)
+    desk = WorkDesk()
+    board = board_for(boards, client, tmp_path, desk)
+
+    job = board.add(
+        {"video": VIDEO_ID, "output": output, "subtitles": "translated", "language": "en-US"}
+    )
+    done = wait_for(board, job["id"])
+
+    assert done["state"] == "done", done
+    assert done["message"] == ALREADY_IN_ENGLISH
+    srt = tmp_path / f"{NAME}.en.srt"
+    assert str(srt) in done["files"]
+    assert "Sentence 0" in srt.read_text(encoding="utf-8")
+    assert desk.take(0.05) is None
+
+
+def test_another_language_than_the_auto_generated_tracks_is_translated(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    client = Client(transport=GeneratedCaptions(2))
+    translator = FakeTranslator(name=MODEL)
+    board = board_for(
+        boards, client, tmp_path, server_translate=server_translate(client, translator)
+    )
+
+    job = board.add(
+        {"video": VIDEO_ID, "output": "subtitles", "subtitles": "translated", "language": "tr"}
+    )
+    done = wait_for(board, job["id"])
+
+    assert done["state"] == "done", done
+    assert done["message"] == "finished"
+    assert translator.requests
+    assert "SENTENCE 0" in Path(done["path"]).read_text(encoding="utf-8")
 
 
 def test_a_video_without_subtitles_fails_with_the_librarys_message(
@@ -837,6 +899,30 @@ def test_a_player_job_with_a_track_written_by_people_says_so(
     answer = board.subtitles(VIDEO_ID)
     assert answer["complete"] is True
     assert [cue["text"] for cue in answer["cues"]] == ["Wir sind keine Fremden"]
+
+
+@pytest.mark.parametrize("server", [False, True], ids=["assistant", "server translator"])
+def test_a_player_job_in_the_language_of_its_auto_generated_track_translates_nothing(
+    tmp_path: Path, boards: list[JobBoard], server: bool
+) -> None:
+    desk = WorkDesk()
+    client = Client(transport=GeneratedCaptions())
+    translator = FakeTranslator(name=MODEL)
+    options = {"server_translate": server_translate(client, translator)} if server else {}
+    board = board_for(boards, client, tmp_path, desk, **options)
+
+    job = board.add({**PLAYER, "language": "en"})
+    done = wait_for(board, job["id"])
+
+    assert done["state"] == "done", done
+    assert done["message"] == ALREADY_IN_ENGLISH
+    assert (done["path"], done["files"]) == (None, [])
+    assert translator.requests == []
+    assert desk.take(0.05) is None
+    answer = board.subtitles(VIDEO_ID)
+    assert (answer["job_id"], answer["language"]) == (job["id"], "en")
+    assert (answer["complete"], answer["pending"]) == (True, False)
+    assert answer["cues"] == cues_of(client.fetch(VIDEO_ID))
 
 
 def test_a_second_job_uses_the_translation_made_earlier(

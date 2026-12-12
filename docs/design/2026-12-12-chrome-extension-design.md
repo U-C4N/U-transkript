@@ -163,7 +163,9 @@ States: `queued`, `waiting_for_assistant`, `translating`, `downloading`, `done`,
   1. The server fetches the source transcript (the spoken language). A video without subtitles
      fails here with the library's message.
   2. When the video has a track written by people in the target language, that track is used
-     and nothing is translated. The job's message says so.
+     and nothing is translated. The job's message says so. Otherwise a source track already in
+     the target language, even auto-generated and with `en-US` counting as `en`, is used as it
+     is, with the message `the subtitles are already in English; nothing was translated`.
   3. Otherwise, with `UTMAX_TRANSLATOR` set, the server translates as `translate_to` does
      today (`translating`).
   4. Otherwise the assistant translates (section 5.5). The job is `waiting_for_assistant`
@@ -456,6 +458,9 @@ were made while writing the design and are his to overturn:
 - The panel is the toolbar popup, not a side panel.
 - The 60 languages of section 5.7, and showing each with its own name.
 - A track written by people in the target language is used instead of a translation.
+- A source track already in the target language, even auto-generated, is used instead of a
+  translation (found in a hand test: an English video, left at "English", asked the
+  assistant to translate 1430 cues from English into English).
 - An `.mp4` with a translation keeps the original track as well.
 - The skip check looks at the media file only; "Subtitles only" always writes its file.
 - The assistant answers batches of the library's translation engine instead of handing back

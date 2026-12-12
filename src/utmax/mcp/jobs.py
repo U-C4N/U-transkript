@@ -10,8 +10,8 @@ earlier job of the same video and language when the board has one.
 
 Three worker threads run the jobs, each one job at a time in order. A job with a translation
 goes to the translation thread first: it makes the skip check, fetches the source and uses a
-track written by people in the target language when the video has one, else the server's
-translator (``UTMAX_TRANSLATOR``). Only a job that needs the assistant goes on to the assistant
+track written by people in the target language when the video has one, or the source itself
+when it is in the target language, else the server's translator (``UTMAX_TRANSLATOR``). Only a job that needs the assistant goes on to the assistant
 thread, which translates through the :class:`~utmax.mcp.assistant.WorkDesk` one job at a time,
 in the order the jobs were made. Every other job, and every job whose translation is finished,
 goes to the file thread. So a job that waits for the assistant does not hold up the others.
@@ -377,8 +377,9 @@ class JobBoard:
 
     def _translate(self, job: _Job) -> None:
         """The translation thread: the skip check, a translation made earlier, the source, then
-        a track written by people or the server's translation; a job that needs the assistant
-        goes on to its thread. Nothing here waits for the assistant."""
+        a track written by people, the source itself when it is in the target language, or the
+        server's translation; a job that needs the assistant goes on to its thread. Nothing
+        here waits for the assistant."""
         kind = _media(job.output)
         if kind is not None and self._skipped(job, kind):
             return
@@ -389,12 +390,15 @@ class JobBoard:
         self._update(job, title=tracks.video.title)
         source = tracks.find().fetch()
         language = job.language or ""
+        name = english_name(language)
         written = _written_by_people(tracks, source, language)
         if written is not None:
             translation = written if isinstance(written, Transcript) else written.fetch()
-            name = english_name(language) or language
             note = f"used the {name} subtitles written by people; nothing was translated"
             self._translated(job, source, translation, note)
+        elif name is not None and english_name(source.language_code) == name:
+            note = f"the subtitles are already in {name}; nothing was translated"
+            self._translated(job, source, source, note)
         elif self._server_translate is not None:
             self._update(job, state="translating", message="translating")
             self._translated(job, source, self._server_translate(source, language), None)
