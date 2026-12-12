@@ -15,6 +15,7 @@ from typing import Any
 import pytest
 
 from utmax.core.languages import english_name
+from utmax.mcp.jobs import _LANGUAGE_CODE
 
 ROOT = Path(__file__).resolve().parent.parent
 EXTENSION = ROOT / "extension"
@@ -30,7 +31,6 @@ LANGUAGE_CODES = {
     "pt", "pa", "ro", "ru", "sr", "sk", "sl", "es", "sw", "sv", "ta", "te", "th", "tr", "uk",
     "ur", "uz", "vi",
 }  # fmt: skip
-LANGUAGE_CODE = re.compile(r"^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*$")
 
 
 def _json(name: str) -> Any:
@@ -58,7 +58,8 @@ def test_the_languages_are_english_and_sixty_more() -> None:
     assert set(codes) == LANGUAGE_CODES
     for language in languages:
         assert set(language) == {"code", "name", "native"}
-        assert LANGUAGE_CODE.match(language["code"])
+        # The server refuses a job whose language does not match its pattern.
+        assert _LANGUAGE_CODE.fullmatch(language["code"])
         assert english_name(language["code"]) == language["name"]
         assert language["native"].strip()
     native = {language["code"]: language["native"] for language in languages}
