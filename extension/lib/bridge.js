@@ -36,6 +36,8 @@ export function mayPass(error) {
  * give the parsed answer or throw a BridgeError. subtitles() gives the answer of
  * GET /v1/videos/{id}/subtitles, or null when the server has no such route (an older
  * utmax-mcp answers 404), and throws a BridgeError for anything else that fails.
+ * translations() does the same for GET /v1/videos/{id}/translations, the video's saved
+ * translations.
  */
 export function createBridge({ port = DEFAULT_PORT, fetch = globalThis.fetch, timeoutMs = 3000 } = {}) {
   const base = `http://127.0.0.1:${port}`;
@@ -88,6 +90,18 @@ export function createBridge({ port = DEFAULT_PORT, fetch = globalThis.fetch, ti
     });
   }
 
+  /** The answer of GET `path`, or null when the server has no such route (404). */
+  async function optional(path) {
+    try {
+      return await call("GET", path);
+    } catch (error) {
+      if (error instanceof BridgeError && error.status === 404) {
+        return null;
+      }
+      throw error;
+    }
+  }
+
   return {
     async status() {
       try {
@@ -110,15 +124,11 @@ export function createBridge({ port = DEFAULT_PORT, fetch = globalThis.fetch, ti
     cancelJob(id) {
       return call("POST", `/v1/jobs/${encodeURIComponent(id)}/cancel`);
     },
-    async subtitles(videoId) {
-      try {
-        return await call("GET", `/v1/videos/${encodeURIComponent(videoId)}/subtitles`);
-      } catch (error) {
-        if (error instanceof BridgeError && error.status === 404) {
-          return null;
-        }
-        throw error;
-      }
+    subtitles(videoId) {
+      return optional(`/v1/videos/${encodeURIComponent(videoId)}/subtitles`);
+    },
+    translations(videoId) {
+      return optional(`/v1/videos/${encodeURIComponent(videoId)}/translations`);
     },
   };
 }

@@ -50,6 +50,7 @@ export const COPY = {
   reloadTab: "Reload this YouTube tab to show the subtitles on it.",
   olderServer:
     "This utmax-mcp is older than the extension. Restart your AI assistant so it starts the new one.",
+  saved: "Saved translations",
 };
 
 const RUNNING = new Set(["queued", "waiting_for_assistant", "translating", "downloading"]);
@@ -113,6 +114,35 @@ function translationLine(translation) {
   return translation?.assistant_listening ? COPY.translationListening : COPY.translationNotListening;
 }
 
+/** The name a language shows under: "Turkish (Türkçe)", or "English" when both are the same. */
+export function languageLabel(language) {
+  return language.native && language.native !== language.name
+    ? `${language.name} (${language.native})`
+    : language.name;
+}
+
+/**
+ * The saved translations of the tab's video, from the answer of
+ * GET /v1/videos/{id}/translations, in its order (the one used last first).
+ */
+function savedViews(saved, videoId, languages) {
+  if (!videoId || saved?.video_id !== videoId || !Array.isArray(saved.translations)) {
+    return [];
+  }
+  const known = Array.isArray(languages) ? languages : [];
+  return saved.translations
+    .filter((entry) => typeof entry?.language === "string" && entry.language !== "")
+    .map((entry) => {
+      const language = known.find((item) => item?.code === entry.language);
+      return {
+        language: entry.language,
+        label: language?.name ? languageLabel(language) : entry.language,
+        showing: entry.language === saved.showing,
+        path: typeof entry.path === "string" ? entry.path : null,
+      };
+    });
+}
+
 function disconnected(notice, subtitles) {
   return {
     bulb: "off",
@@ -124,9 +154,11 @@ function disconnected(notice, subtitles) {
     canDownload: false,
     canSubtitlesOnly: false,
     canShowOnVideo: false,
+    canShowSaved: false,
     subtitles,
     translation: null,
     jobs: [],
+    saved: [],
   };
 }
 
@@ -159,8 +191,20 @@ export function actionErrorText(error, request) {
  * loads); videoError the BridgeError of that request; choices the normalized choices.
  * playerPage says whether the tab is a page where the subtitles show on the player (see
  * onPlayerPage() in overlay.js), and reloadTab that the tab's content script did not answer.
+ * saved is the GET /v1/videos/{id}/translations answer (null before it came, or from an older
+ * utmax-mcp) and languages the language list, which names the saved translations.
  */
-export function viewModel({ link, videoId, video, videoError, choices, playerPage, reloadTab }) {
+export function viewModel({
+  link,
+  videoId,
+  video,
+  videoError,
+  choices,
+  playerPage,
+  reloadTab,
+  saved = null,
+  languages = [],
+}) {
   const choice = choices.subtitles;
   const status = link?.connected ? link.status : null;
   if (!status) {
@@ -193,8 +237,11 @@ export function viewModel({ link, videoId, video, videoError, choices, playerPag
     canDownload: canChoose && (loaded || subtitles === "none"),
     canSubtitlesOnly: canOriginal && subtitles !== "none",
     canShowOnVideo: canOriginal && subtitles === "translated" && playerPage === true,
+    // A saved translation needs neither the video's tracks nor the choices.
+    canShowSaved: Boolean(videoId) && playerPage === true,
     subtitles,
     translation: translationLine(status.translation),
     jobs: jobViews(Array.isArray(status.jobs) ? status.jobs : [], videoId),
+    saved: savedViews(saved, videoId, languages),
   };
 }

@@ -4,7 +4,8 @@
  * What shows is decided by lib/view.js. This file only fetches, stores, posts and puts the
  * model into the page. Text from the server or from YouTube is set with textContent only.
  * After it posted a translation it tells the tab's content script, which shows the
- * translation on YouTube's player.
+ * translation on YouTube's player. It lists the video's saved translations, and a click on one
+ * shows it on the player.
  */
 
 import { createBridge, mayPass } from "./lib/bridge.js";
@@ -13,7 +14,7 @@ import { iconPaths } from "./lib/icons.js";
 import { REFRESH } from "./lib/messages.js";
 import { onPlayerPage } from "./lib/overlay.js";
 import { videoIdFromUrl } from "./lib/video.js";
-import { actionErrorText, COPY, viewModel } from "./lib/view.js";
+import { actionErrorText, COPY, languageLabel, viewModel } from "./lib/view.js";
 
 const POLL_MS = 1000;
 const STATUS_TIMEOUT_MS = 3000;
@@ -24,6 +25,7 @@ const COPIED_MS = 1500;
 const STORAGE_KEY = "choices";
 const SEPARATOR = "──────────";
 const ENGLISH = { code: "en", name: "English", native: "English" };
+const ENDED = new Set(["done", "failed", "cancelled"]);
 
 const $ = (id) => document.getElementById(id);
 
@@ -37,6 +39,8 @@ const page = {
   subtitlesOnly: $("subtitles-only"),
   showOnVideo: $("show-on-video"),
   overlay: $("overlay"),
+  saved: $("saved"),
+  savedList: $("saved-list"),
   actionError: $("action-error"),
   jobs: $("jobs"),
   translation: $("translation"),
@@ -58,6 +62,13 @@ const state = {
   videoError: null,
   videoLoading: false,
   videoRetryAt: 0,
+  // The answer of GET /v1/videos/{id}/translations: the video's saved translations.
+  saved: null,
+  savedWanted: true,
+  savedLoading: false,
+  savedRetryAt: 0,
+  // The jobs of the tab's video that ran at the last poll: when one ends, the list is asked again.
+  running: new Set(),
   link: { connected: false, status: null },
   generation: 0,
   bridge: null,
@@ -73,6 +84,7 @@ const state = {
 let timer = null;
 let polling = false;
 let pollAgain = false;
+let savedKey = null;
 const jobItems = new Map();
 
 // --- small helpers ---------------------------------------------------------------------------
@@ -96,6 +108,8 @@ function model() {
     choices: state.choices,
     playerPage: state.playerPage,
     reloadTab: state.reloadTab,
+    saved: state.saved,
+    languages: state.languages,
   });
 }
 
@@ -147,6 +161,10 @@ function connect() {
   state.videoError = null;
   state.videoLoading = false;
   state.videoRetryAt = 0;
+  state.saved = null;
+  state.savedWanted = true;
+  state.savedRetryAt = 0;
+  state.running = new Set();
   poll();
 }
 
@@ -165,6 +183,10 @@ async function poll() {
       const current = model();
       setIcon(current.bulb === "on");
       loadVideo(current.bulb === "on");
+      if (jobEnded(link.status)) {
+        state.savedWanted = true;
+      }
+      loadSaved(current.bulb === "on");
       render();
     }
   } finally {
@@ -229,6 +251,63 @@ function loadVideo(connected) {
     });
 }
 
+/** Whether a job of the tab's video ended (or left the board) since the last poll. */
+function jobEnded(status) {
+  const jobs = Array.isArray(status?.jobs) ? status.jobs : [];
+  const running = new Set(
+    jobs
+      .filter((job) => job.video_id === state.videoId && !ENDED.has(job.state))
+      .map((job) => job.id),
+  );
+  const ended = [...state.running].some((id) => !running.has(id));
+  state.running = running;
+  return ended;
+}
+
+/**
+ * Asks for the saved translations of the tab's video when they are wanted: when the panel
+ * opens on a video, after a job it posted, and when a job of the video ends.
+ */
+function loadSaved(connected) {
+  if (!connected || !state.videoId || !state.savedWanted || state.savedLoading) {
+    return;
+  }
+  if (Date.now() < state.savedRetryAt) {
+    return;
+  }
+  const generation = state.generation;
+  state.savedWanted = false;
+  state.savedLoading = true;
+  state.bridge
+    .translations(state.videoId)
+    .then(
+      (answer) => {
+        if (generation === state.generation) {
+          state.saved = answer;
+        }
+      },
+      (error) => {
+        if (generation === state.generation && mayPass(error)) {
+          // Not answered in time, or utmax-mcp failed: ask again later.
+          state.savedWanted = true;
+          state.savedRetryAt = Date.now() + VIDEO_RETRY_MS;
+        }
+      },
+    )
+    .finally(() => {
+      if (generation === state.generation) {
+        state.savedLoading = false;
+        render();
+      }
+    });
+}
+
+function wantSaved() {
+  state.savedWanted = true;
+  state.savedRetryAt = 0;
+  loadSaved(model().bulb === "on");
+}
+
 async function act(request, body = null) {
   if (state.posting) {
     return;
@@ -271,6 +350,7 @@ async function refreshTab() {
 function post(body) {
   act(async () => {
     await state.actions.addJob(body);
+    wantSaved();
     if (body.subtitles === "translated") {
       await refreshTab();
     }
@@ -285,11 +365,15 @@ function postJob(output, subtitles) {
   post(body);
 }
 
-function showOnVideo() {
+/**
+ * Shows the translation into `language` on the player: "Show on video" and a saved
+ * translation both post this job. Only the checkbox of the choices changes.
+ */
+function showOnVideo(language) {
   if (!state.choices.overlay) {
     choose({ overlay: true });
   }
-  postJob("player", "translated");
+  post({ video: state.videoId, output: "player", subtitles: "translated", language });
 }
 
 function downloadAgain(id) {
@@ -344,10 +428,7 @@ function fillLanguages() {
   state.languages.forEach((language, index) => {
     const option = document.createElement("option");
     option.value = language.code;
-    option.textContent =
-      language.native && language.native !== language.name
-        ? `${language.name} (${language.native})`
-        : language.name;
+    option.textContent = languageLabel(language);
     page.language.append(option);
     if (index === 0 && state.languages.length > 1) {
       const separator = document.createElement("option");
@@ -453,6 +534,28 @@ function renderJobs(jobs) {
   });
 }
 
+function renderSaved(view) {
+  page.saved.hidden = view.saved.length === 0;
+  const key = JSON.stringify(view.saved);
+  // Rebuild the buttons only when the list changed, so a button under the pointer stays put.
+  if (key !== savedKey) {
+    savedKey = key;
+    page.savedList.replaceChildren(
+      ...view.saved.map((item) => {
+        const made = element("button", "small saved-language", item.label);
+        made.type = "button";
+        made.dataset.language = item.language;
+        made.title = item.path ?? "";
+        made.setAttribute("aria-pressed", String(item.showing));
+        return made;
+      }),
+    );
+  }
+  for (const made of page.savedList.children) {
+    made.disabled = !view.canShowSaved || state.posting;
+  }
+}
+
 function render() {
   const view = model();
   page.bulb.dataset.state = view.bulb;
@@ -460,6 +563,7 @@ function render() {
   page.bulbLabel.textContent = view.bulbLabel;
   show(page.title, view.title);
   show(page.notice, view.notice);
+  renderSaved(view);
 
   for (const radio of page.formats) {
     radio.checked = radio.value === state.choices.format;
@@ -509,7 +613,13 @@ page.download.addEventListener("click", () => {
 page.subtitlesOnly.addEventListener("click", () => {
   postJob("subtitles", model().subtitles);
 });
-page.showOnVideo.addEventListener("click", showOnVideo);
+page.showOnVideo.addEventListener("click", () => showOnVideo(state.choices.language));
+page.savedList.addEventListener("click", (event) => {
+  const language = event.target.closest("button[data-language]")?.dataset.language;
+  if (language && model().canShowSaved) {
+    showOnVideo(language);
+  }
+});
 page.overlay.addEventListener("change", () => choose({ overlay: page.overlay.checked }));
 
 page.jobs.addEventListener("click", (event) => {

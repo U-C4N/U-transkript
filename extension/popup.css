@@ -95,6 +95,23 @@ h1 {
   color: var(--muted);
 }
 
+.saved {
+  margin: 10px 0 4px;
+}
+
+.saved-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.saved-language[aria-pressed="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+  font-weight: 600;
+}
+
 .choices {
   margin: 10px 0;
 }

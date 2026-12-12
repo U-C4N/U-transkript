@@ -388,3 +388,89 @@ test("a player job that runs shows its state like any other", () => {
   assert.equal(item.percent, 50);
   assert.equal(item.canCancel, true);
 });
+
+const LANGUAGES = [
+  { code: "en", name: "English", native: "English" },
+  { code: "tr", name: "Turkish", native: "Türkçe" },
+  { code: "de", name: "German", native: "Deutsch" },
+];
+const TR_PATH = "C:\\Users\\me\\Downloads\\utmax\\translations\\Title [dQw4w9WgXcQ].tr.srt";
+const EN_PATH = "C:\\Users\\me\\Downloads\\utmax\\translations\\Title [dQw4w9WgXcQ].en.srt";
+
+function saved(translations, showing = null, videoId = ID) {
+  return { video_id: videoId, showing, translations };
+}
+
+test("the copy of the saved translations", () => {
+  assert.equal(COPY.saved, "Saved translations");
+});
+
+test("without an answer or with an empty list nothing is saved", () => {
+  assert.deepEqual(view({ languages: LANGUAGES }).saved, []);
+  assert.deepEqual(view({ saved: null, languages: LANGUAGES }).saved, []);
+  assert.deepEqual(view({ saved: saved([]), languages: LANGUAGES }).saved, []);
+});
+
+test("the saved translations in the route's order, with the one showing marked", () => {
+  const answer = saved(
+    [
+      { language: "tr", path: TR_PATH },
+      { language: "en", path: EN_PATH },
+    ],
+    "tr",
+  );
+  assert.deepEqual(view({ saved: answer, languages: LANGUAGES }).saved, [
+    { language: "tr", label: "Turkish (Türkçe)", showing: true, path: TR_PATH },
+    { language: "en", label: "English", showing: false, path: EN_PATH },
+  ]);
+  const none = view({ saved: { ...answer, showing: null }, languages: LANGUAGES }).saved;
+  assert.deepEqual(
+    none.map((item) => item.showing),
+    [false, false],
+  );
+});
+
+test("a saved language that is not in the list is labelled with its code", () => {
+  const answer = saved([{ language: "x-klingon", path: "C:/t/a [dQw4w9WgXcQ].x-klingon.srt" }]);
+  const [item] = view({ saved: answer, languages: LANGUAGES }).saved;
+  assert.equal(item.label, "x-klingon");
+  const [bare] = view({ saved: saved([{ language: "tr", path: TR_PATH }]) }).saved;
+  assert.equal(bare.label, "tr");
+});
+
+test("the saved translations of another video or a broken answer are not listed", () => {
+  const other = saved([{ language: "tr", path: TR_PATH }], "tr", OTHER);
+  assert.deepEqual(view({ saved: other, languages: LANGUAGES }).saved, []);
+  const broken = saved([null, { language: 7 }, { path: TR_PATH }, { language: "tr", path: TR_PATH }]);
+  assert.deepEqual(
+    view({ saved: broken, languages: LANGUAGES }).saved.map((item) => item.language),
+    ["tr"],
+  );
+  assert.deepEqual(view({ saved: { video_id: ID, translations: "tr" }, languages: LANGUAGES }).saved, []);
+});
+
+test("a saved translation can be shown while connected on a watch page", () => {
+  const answer = saved([{ language: "tr", path: TR_PATH }]);
+  const model = view({ saved: answer, languages: LANGUAGES });
+  assert.equal(model.canShowSaved, true);
+  // The video's tracks are not needed, nor the choices.
+  assert.equal(view({ saved: answer, video: SILENT, choices: { ...DEFAULTS, subtitles: "none" } }).canShowSaved, true);
+  assert.equal(view({ saved: answer, video: null }).canShowSaved, true);
+});
+
+test("a saved translation cannot be shown off a watch page or while not connected", () => {
+  const answer = saved([{ language: "tr", path: TR_PATH }]);
+  for (const playerPage of [false, undefined]) {
+    const model = view({ saved: answer, languages: LANGUAGES, playerPage });
+    assert.equal(model.canShowSaved, false, String(playerPage));
+    assert.equal(model.saved.length, 1);
+  }
+  const offline = view({ saved: answer, languages: LANGUAGES, link: OFFLINE });
+  assert.equal(offline.canShowSaved, false);
+  assert.deepEqual(offline.saved, []);
+  const newer = view({ saved: answer, languages: LANGUAGES, link: link({ protocol: 2 }) });
+  assert.equal(newer.canShowSaved, false);
+  assert.deepEqual(newer.saved, []);
+  assert.equal(view({ saved: answer, videoId: null, video: null }).canShowSaved, false);
+  assert.deepEqual(view({ saved: answer, videoId: null, video: null }).saved, []);
+});

@@ -197,3 +197,47 @@ test("a failure of subtitles is a BridgeError", async () => {
     return true;
   });
 });
+
+test("translations asks GET /v1/videos/{id}/translations", async () => {
+  const answer = {
+    video_id: "M7lc1UVf-VE",
+    showing: "tr",
+    translations: [
+      { language: "tr", path: "C:\\Users\\me\\Downloads\\utmax\\translations\\Title [M7lc1UVf-VE].tr.srt" },
+    ],
+  };
+  const { fetch, calls } = fakeFetch(() => json(answer));
+  assert.deepEqual(await createBridge({ fetch }).translations("M7lc1UVf-VE"), answer);
+  assert.deepEqual(calls, [
+    {
+      url: "http://127.0.0.1:47813/v1/videos/M7lc1UVf-VE/translations",
+      method: "GET",
+      headers: GET_HEADERS,
+      body: undefined,
+    },
+  ]);
+});
+
+test("translations of an older server without the route is null", async () => {
+  const withBody = fakeFetch(() => json({ error: { message: "Not found.", suggestion: null } }, 404));
+  assert.equal(await createBridge({ fetch: withBody.fetch }).translations("M7lc1UVf-VE"), null);
+  const bare = fakeFetch(() => new Response("nope", { status: 404 }));
+  assert.equal(await createBridge({ fetch: bare.fetch }).translations("M7lc1UVf-VE"), null);
+});
+
+test("a failure of translations is a BridgeError", async () => {
+  const error = { message: "Not a valid video ID.", suggestion: "Check the link." };
+  const refused = fakeFetch(() => json({ error }, 400));
+  await assert.rejects(createBridge({ fetch: refused.fetch }).translations("bad"), (thrown) => {
+    assert.ok(thrown instanceof BridgeError);
+    assert.equal(thrown.status, 400);
+    assert.equal(thrown.message, "Not a valid video ID.");
+    return true;
+  });
+  const offline = fakeFetch(() => Promise.reject(new TypeError("Failed to fetch")));
+  await assert.rejects(createBridge({ fetch: offline.fetch }).translations("M7lc1UVf-VE"), (thrown) => {
+    assert.ok(thrown instanceof BridgeError);
+    assert.equal(thrown.status, 0);
+    return true;
+  });
+});
