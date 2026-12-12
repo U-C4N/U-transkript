@@ -88,6 +88,8 @@ export function createFollower({
   let timer = null;
   let generation = 0;
   let stopped = false;
+  // The whole translation of this video kept last, so the same one is not written again.
+  let keptKey = null;
 
   function cues() {
     return lines.length > 0 ? lines : kept;
@@ -139,11 +141,26 @@ export function createFollower({
       show();
     }
     if (answered.length > 0 && answer.complete === true) {
-      const translation = { language: answer.language ?? null, cues: answered };
-      Promise.resolve()
-        .then(() => remember(id, translation))
-        .catch(() => {});
+      keep(id, answer, answered);
     }
+  }
+
+  // Keeps a whole translation once: the server answers the same one at every poll while
+  // another job of the video is pending, and each write reaches every YouTube tab.
+  function keep(id, answer, answered) {
+    const language = answer.language ?? null;
+    const key = JSON.stringify([answer.job_id ?? null, language, answered.length]);
+    if (key === keptKey) {
+      return;
+    }
+    keptKey = key;
+    Promise.resolve()
+      .then(() => remember(id, { language, cues: answered }))
+      .catch(() => {
+        if (keptKey === key) {
+          keptKey = null;
+        }
+      });
   }
 
   async function refresh() {
@@ -209,6 +226,7 @@ export function createFollower({
     lines = [];
     pending = false;
     failures = 0;
+    keptKey = null;
     show();
     if (id) {
       loadKept(id, generation);

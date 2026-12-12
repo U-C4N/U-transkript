@@ -201,6 +201,69 @@ test("a whole translation is kept; one that is half done shows but is not kept",
   assert.deepEqual(run.remembered, [{ videoId: ID, language: "tr", cues: LINES }]);
 });
 
+test("a whole translation answered again while another job is pending is kept once", async () => {
+  const whole = answer({ complete: true, pending: true, language: "tr" });
+  const run = harness({ replies: [whole, whole, whole, whole, whole] });
+  run.follower.follow(ID);
+  await flush();
+  for (let poll = 1; poll < 5; poll += 1) {
+    await run.fire();
+  }
+  assert.equal(run.asks.length, 5);
+  assert.deepEqual(run.remembered, [{ videoId: ID, language: "tr", cues: LINES }]);
+});
+
+test("another whole translation of the video is kept again, and so is the same one after another video", async () => {
+  const turkish = answer({ complete: true, language: "tr" });
+  const french = answer({ complete: true, language: "fr", job_id: "f00d" });
+  const run = harness({
+    replies: [turkish, french, answer({ video_id: OTHER, complete: true }), turkish],
+  });
+  run.follower.follow(ID);
+  await flush();
+  run.follower.refresh();
+  await flush();
+  run.follower.follow(OTHER);
+  await flush();
+  run.follower.follow(ID);
+  await flush();
+  assert.deepEqual(
+    run.remembered.map((kept) => [kept.videoId, kept.language]),
+    [
+      [ID, "tr"],
+      [ID, "fr"],
+      [OTHER, "en"],
+      [ID, "tr"],
+    ],
+  );
+});
+
+test("a translation that could not be kept is kept at the next answer", async () => {
+  const whole = answer({ complete: true });
+  let refusals = 1;
+  const remembered = [];
+  const follower = createFollower({
+    ask: async () => whole,
+    recall: async () => null,
+    async remember(videoId) {
+      if (refusals > 0) {
+        refusals -= 1;
+        throw new Error("QUOTA_BYTES quota exceeded");
+      }
+      remembered.push(videoId);
+    },
+    render() {},
+    setTimer: () => 1,
+    clearTimer() {},
+  });
+  follower.follow(ID);
+  await flush();
+  assert.deepEqual(remembered, []);
+  follower.refresh();
+  await flush();
+  assert.deepEqual(remembered, [ID]);
+});
+
 test("the kept translation shows when the server has none or does not answer", async () => {
   const run = harness({ replies: [FAILED, NONE], kept: { [ID]: KEPT } });
   run.follower.follow(ID);
