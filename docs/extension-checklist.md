@@ -6,7 +6,17 @@ only a real browser, a real assistant and YouTube show. Write the results (date,
 version, client, pass or fail, notes) into the pull request or the GitHub release notes.
 
 Set up: `utmax-mcp` from this branch in an MCP client (Claude Code first), `UTMAX_TRANSLATOR`
-not set unless a check says so, and an empty download folder.
+not set unless a check says so, and an empty download folder. The README's commands install
+the release from PyPI, which has no bridge before 0.3.0; to run the branch in Claude Code, from
+the clone:
+
+```bash
+claude mcp add utmax -- uv run --directory "$(pwd)" --extra mcp utmax-mcp
+```
+
+Run Claude Code in the clone: the default local scope keeps this server to that folder, and
+a `utmax` server set up for all projects stays as it is elsewhere. Remove it afterwards with
+`claude mcp remove utmax`.
 
 ## Loading and the bulb
 
