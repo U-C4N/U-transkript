@@ -1,0 +1,514 @@
+/**
+ * The toolbar panel: reads the tab's video, polls utmax-mcp's bridge and renders viewModel().
+ *
+ * What shows is decided by lib/view.js. This file only fetches, stores, posts and puts the
+ * model into the page. Text from the server or from YouTube is set with textContent only.
+ */
+
+import { createBridge } from "./lib/bridge.js";
+import { DEFAULTS, normalizeChoices } from "./lib/choices.js";
+import { iconPaths } from "./lib/icons.js";
+import { videoIdFromUrl } from "./lib/video.js";
+import { COPY, viewModel } from "./lib/view.js";
+
+const POLL_MS = 1000;
+const STATUS_TIMEOUT_MS = 3000;
+// GET /v1/videos asks YouTube; the bridge allows a connection 30 s of silence.
+const ACTION_TIMEOUT_MS = 30000;
+const VIDEO_RETRY_MS = 5000;
+const COPIED_MS = 1500;
+const STORAGE_KEY = "choices";
+const SEPARATOR = "──────────";
+const ENGLISH = { code: "en", name: "English", native: "English" };
+
+const $ = (id) => document.getElementById(id);
+
+const page = {
+  bulb: $("bulb"),
+  bulbLabel: $("bulb-label"),
+  title: $("title"),
+  notice: $("notice"),
+  language: $("language"),
+  download: $("download"),
+  subtitlesOnly: $("subtitles-only"),
+  actionError: $("action-error"),
+  jobs: $("jobs"),
+  translation: $("translation"),
+  port: $("port"),
+  formats: [...document.querySelectorAll('input[name="format"]')],
+  subtitles: [...document.querySelectorAll('input[name="subtitles"]')],
+};
+
+const state = {
+  languages: [ENGLISH],
+  choices: { ...DEFAULTS },
+  videoId: null,
+  video: null,
+  videoError: null,
+  videoLoading: false,
+  videoRetryAt: 0,
+  link: { connected: false, status: null },
+  generation: 0,
+  bridge: null,
+  actions: null,
+  posting: false,
+  actionError: null,
+  copied: null,
+  icon: null,
+};
+
+let timer = null;
+let polling = false;
+let pollAgain = false;
+const jobItems = new Map();
+
+// --- small helpers ---------------------------------------------------------------------------
+
+function show(element, text) {
+  element.textContent = text ?? "";
+  element.hidden = text === null || text === undefined || text === "";
+}
+
+function sentence(error) {
+  if (!error) {
+    return null;
+  }
+  return [error.message, error.suggestion].filter(Boolean).join(" ") || String(error);
+}
+
+function rawJob(id) {
+  const jobs = state.link.status?.jobs;
+  return Array.isArray(jobs) ? jobs.find((job) => job.id === id) : undefined;
+}
+
+function model() {
+  return viewModel({
+    link: state.link,
+    videoId: state.videoId,
+    video: state.video,
+    videoError: state.videoError,
+    choices: state.choices,
+  });
+}
+
+// --- storage, tab and languages --------------------------------------------------------------
+
+async function activeTabUrl() {
+  try {
+    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+    return tab?.url ?? null;
+  } catch {
+    return null;
+  }
+}
+
+async function storedChoices() {
+  try {
+    const stored = await chrome.storage.local.get(STORAGE_KEY);
+    return stored?.[STORAGE_KEY];
+  } catch {
+    return undefined;
+  }
+}
+
+async function loadLanguages() {
+  try {
+    const response = await fetch(chrome.runtime.getURL("languages.json"));
+    const languages = await response.json();
+    if (Array.isArray(languages) && languages.length > 0) {
+      return languages;
+    }
+  } catch {
+    // Fall back to English alone.
+  }
+  return [ENGLISH];
+}
+
+function save() {
+  chrome.storage.local.set({ [STORAGE_KEY]: state.choices }).catch(() => {});
+}
+
+// --- the bridge ------------------------------------------------------------------------------
+
+function connect() {
+  state.generation += 1;
+  state.bridge = createBridge({ port: state.choices.port, timeoutMs: STATUS_TIMEOUT_MS });
+  state.actions = createBridge({ port: state.choices.port, timeoutMs: ACTION_TIMEOUT_MS });
+  state.link = { connected: false, status: null };
+  state.video = null;
+  state.videoError = null;
+  state.videoLoading = false;
+  state.videoRetryAt = 0;
+  poll();
+}
+
+async function poll() {
+  if (polling) {
+    pollAgain = true;
+    return;
+  }
+  polling = true;
+  clearTimeout(timer);
+  try {
+    const generation = state.generation;
+    const link = await state.bridge.status();
+    if (generation === state.generation) {
+      state.link = link;
+      const current = model();
+      setIcon(current.bulb === "on");
+      loadVideo(current.bulb === "on");
+      render();
+    }
+  } finally {
+    polling = false;
+    if (pollAgain) {
+      pollAgain = false;
+      poll();
+    } else {
+      timer = setTimeout(poll, POLL_MS);
+    }
+  }
+}
+
+function setIcon(connected) {
+  if (state.icon === connected) {
+    return;
+  }
+  state.icon = connected;
+  chrome.action.setIcon({ path: iconPaths(connected) }).catch(() => {
+    state.icon = null;
+  });
+}
+
+function loadVideo(connected) {
+  if (!connected || !state.videoId || state.video || state.videoError || state.videoLoading) {
+    return;
+  }
+  if (Date.now() < state.videoRetryAt) {
+    return;
+  }
+  const generation = state.generation;
+  const videoId = state.videoId;
+  state.videoLoading = true;
+  state.actions
+    .video(videoId)
+    .then(
+      (answer) => {
+        if (generation === state.generation) {
+          state.video = answer;
+        }
+      },
+      (error) => {
+        if (generation !== state.generation) {
+          return;
+        }
+        if (error?.status === 0) {
+          // Not answered in time, or the connection dropped: ask again later.
+          state.videoRetryAt = Date.now() + VIDEO_RETRY_MS;
+        } else {
+          state.videoError = error;
+        }
+      },
+    )
+    .finally(() => {
+      if (generation === state.generation) {
+        state.videoLoading = false;
+        render();
+      }
+    });
+}
+
+async function act(request) {
+  if (state.posting) {
+    return;
+  }
+  state.posting = true;
+  state.actionError = null;
+  render();
+  try {
+    await request();
+  } catch (error) {
+    state.actionError = error;
+  } finally {
+    state.posting = false;
+    render();
+    poll();
+  }
+}
+
+function postJob(output, subtitles) {
+  const body = { video: state.videoId, output, subtitles };
+  if (subtitles === "translated") {
+    body.language = state.choices.language;
+  }
+  act(() => state.actions.addJob(body));
+}
+
+function downloadAgain(id) {
+  const job = rawJob(id);
+  if (!job) {
+    return;
+  }
+  const body = {
+    video: job.video_id,
+    output: job.output,
+    subtitles: job.subtitles,
+    overwrite: true,
+  };
+  if (job.subtitles === "translated" && job.language) {
+    body.language = job.language;
+  }
+  act(() => state.actions.addJob(body));
+}
+
+async function copyPath(id, path) {
+  try {
+    await navigator.clipboard.writeText(path);
+  } catch (error) {
+    state.actionError = error;
+    render();
+    return;
+  }
+  state.copied = id;
+  render();
+  setTimeout(() => {
+    if (state.copied === id) {
+      state.copied = null;
+      render();
+    }
+  }, COPIED_MS);
+}
+
+// --- rendering -------------------------------------------------------------------------------
+
+function fillStaticText() {
+  for (const element of document.querySelectorAll("[data-copy]")) {
+    const text = COPY[element.dataset.copy];
+    if (typeof text === "string") {
+      element.textContent = text;
+    }
+  }
+}
+
+function fillLanguages() {
+  page.language.replaceChildren();
+  state.languages.forEach((language, index) => {
+    const option = document.createElement("option");
+    option.value = language.code;
+    option.textContent =
+      language.native && language.native !== language.name
+        ? `${language.name} (${language.native})`
+        : language.name;
+    page.language.append(option);
+    if (index === 0 && state.languages.length > 1) {
+      const separator = document.createElement("option");
+      separator.disabled = true;
+      separator.textContent = SEPARATOR;
+      page.language.append(separator);
+    }
+  });
+}
+
+function element(tag, className, ...children) {
+  const made = document.createElement(tag);
+  if (className) {
+    made.className = className;
+  }
+  made.append(...children);
+  return made;
+}
+
+function button(action, text = "") {
+  const made = element("button", "small", text);
+  made.type = "button";
+  made.dataset.action = action;
+  return made;
+}
+
+function newJobItem(id) {
+  const parts = {
+    title: element("span", "job-title"),
+    label: element("span", "job-label"),
+    progress: element("progress"),
+    percent: element("span", "job-percent"),
+    message: element("p", "job-message"),
+    error: element("p", "job-error error"),
+    path: element("code"),
+    copy: button("copy"),
+    again: button("again", COPY.again),
+    cancel: button("cancel", COPY.cancel),
+  };
+  parts.progress.max = 100;
+  parts.bar = element("div", "job-bar", parts.progress, parts.percent);
+  parts.pathRow = element("div", "job-path", parts.path, parts.copy);
+  parts.actions = element("div", "job-actions", parts.again, parts.cancel);
+  parts.item = element(
+    "li",
+    "job",
+    element("div", "job-head", parts.title, parts.label),
+    parts.bar,
+    parts.message,
+    parts.error,
+    parts.pathRow,
+    parts.actions,
+  );
+  parts.item.dataset.id = id;
+  return parts;
+}
+
+function renderJob(parts, job) {
+  parts.item.dataset.state = rawJob(job.id)?.state ?? "";
+  parts.title.textContent = job.title ?? "";
+  parts.title.title = job.title ?? "";
+  parts.label.textContent = job.label ?? "";
+  parts.bar.hidden = !job.canCancel;
+  if (job.percent === null) {
+    parts.progress.removeAttribute("value");
+    parts.percent.textContent = "";
+  } else {
+    parts.progress.value = job.percent;
+    parts.percent.textContent = `${job.percent}%`;
+  }
+  show(parts.message, job.message);
+  show(parts.error, job.error);
+  parts.pathRow.hidden = !job.path;
+  parts.path.textContent = job.path ?? "";
+  parts.path.title = job.path ?? "";
+  parts.copy.textContent = state.copied === job.id ? COPY.copied : COPY.copy;
+  parts.again.hidden = !job.canRetry;
+  parts.cancel.hidden = !job.canCancel;
+  parts.again.disabled = state.posting;
+  parts.cancel.disabled = state.posting;
+  parts.actions.hidden = !job.canRetry && !job.canCancel;
+}
+
+function renderJobs(jobs) {
+  const ids = new Set(jobs.map((job) => job.id));
+  for (const [id, parts] of jobItems) {
+    if (!ids.has(id)) {
+      parts.item.remove();
+      jobItems.delete(id);
+    }
+  }
+  jobs.forEach((job, index) => {
+    let parts = jobItems.get(job.id);
+    if (!parts) {
+      parts = newJobItem(job.id);
+      jobItems.set(job.id, parts);
+    }
+    renderJob(parts, job);
+    // Move an item only when it is out of place, so a button under the pointer stays put.
+    if (page.jobs.children[index] !== parts.item) {
+      page.jobs.insertBefore(parts.item, page.jobs.children[index] ?? null);
+    }
+  });
+}
+
+function render() {
+  const view = model();
+  page.bulb.dataset.state = view.bulb;
+  page.bulb.setAttribute("aria-label", view.bulbLabel);
+  page.bulbLabel.textContent = view.bulbLabel;
+  show(page.title, view.title);
+  show(page.notice, view.notice);
+
+  for (const radio of page.formats) {
+    radio.checked = radio.value === state.choices.format;
+    radio.disabled = !view.canChoose;
+  }
+  for (const radio of page.subtitles) {
+    radio.checked = radio.value === view.subtitles;
+    radio.disabled = radio.value === "none" ? !view.canChoose : !view.canOriginal;
+  }
+  if (page.language.value !== state.choices.language) {
+    page.language.value = state.choices.language;
+  }
+  page.language.disabled = !view.canOriginal;
+
+  page.download.disabled = !view.canDownload || state.posting;
+  page.subtitlesOnly.disabled = !view.canSubtitlesOnly || state.posting;
+  show(page.actionError, sentence(state.actionError));
+
+  renderJobs(view.jobs);
+  show(page.translation, view.translation);
+}
+
+// --- events ----------------------------------------------------------------------------------
+
+function choose(change) {
+  state.choices = normalizeChoices({ ...state.choices, ...change }, state.languages);
+  state.actionError = null;
+  save();
+  render();
+}
+
+for (const radio of page.formats) {
+  radio.addEventListener("change", () => choose({ format: radio.value }));
+}
+for (const radio of page.subtitles) {
+  radio.addEventListener("change", () => choose({ subtitles: radio.value }));
+}
+page.language.addEventListener("change", () => {
+  choose({ language: page.language.value, subtitles: "translated" });
+});
+
+page.download.addEventListener("click", () => {
+  postJob(state.choices.format, model().subtitles);
+});
+page.subtitlesOnly.addEventListener("click", () => {
+  postJob("subtitles", model().subtitles);
+});
+
+page.jobs.addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-action]");
+  const id = button?.closest("li.job")?.dataset.id;
+  if (!button || !id) {
+    return;
+  }
+  const action = button.dataset.action;
+  if (action === "cancel") {
+    act(() => state.actions.cancelJob(id));
+  } else if (action === "again") {
+    downloadAgain(id);
+  } else if (action === "copy") {
+    const path = rawJob(id)?.path;
+    if (path) {
+      copyPath(id, path);
+    }
+  }
+});
+
+page.port.addEventListener("change", () => {
+  const wanted = page.port.value.trim();
+  const choices = normalizeChoices({ ...state.choices, port: wanted }, state.languages);
+  if (String(choices.port) !== wanted) {
+    // Not a port from 1 to 65535: keep the one in use.
+    page.port.value = String(state.choices.port);
+    return;
+  }
+  if (choices.port === state.choices.port) {
+    return;
+  }
+  state.choices = choices;
+  save();
+  connect();
+});
+
+// --- start -----------------------------------------------------------------------------------
+
+async function start() {
+  fillStaticText();
+  const [url, stored, languages] = await Promise.all([
+    activeTabUrl(),
+    storedChoices(),
+    loadLanguages(),
+  ]);
+  state.languages = languages;
+  state.videoId = videoIdFromUrl(url);
+  state.choices = normalizeChoices(stored, languages);
+  fillLanguages();
+  page.port.value = String(state.choices.port);
+  connect();
+}
+
+start();

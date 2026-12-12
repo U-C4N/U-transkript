@@ -7,6 +7,7 @@ import json
 import re
 import struct
 import zlib
+from html.parser import HTMLParser
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -101,6 +102,82 @@ def test_the_extension_and_the_server_agree() -> None:
     assert re.findall(r"\bDEFAULT_PORT = (\d+)", bridge) == [str(DEFAULT_EXTENSION_PORT)]
     assert re.findall(r"\bPROTOCOL = (\d+)", bridge) == ["1"]
     assert re.findall(r"\bport: (\d+)", choices) == [str(DEFAULT_EXTENSION_PORT)]
+
+
+class _Page(HTMLParser):
+    """The parts of popup.html the tests look at."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.ids: set[str] = set()
+        self.links: list[str] = []
+        self.radios: dict[str, set[str]] = {}
+        self.scripts: list[dict[str, str | None]] = []
+        self.inline: list[str] = []
+        self._in_script = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script and data.strip():
+            self.inline.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "script":
+            self._in_script = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = dict(attrs)
+        if values.get("id"):
+            self.ids.add(str(values["id"]))
+        for name in ("src", "href"):
+            if values.get(name):
+                self.links.append(str(values[name]))
+        if tag == "input" and values.get("type") == "radio":
+            self.radios.setdefault(str(values.get("name")), set()).add(str(values.get("value")))
+        if tag == "script":
+            self.scripts.append(values)
+            self._in_script = True
+
+
+def _page() -> _Page:
+    page = _Page()
+    page.feed((EXTENSION / "popup.html").read_text(encoding="utf-8"))
+    page.close()
+    return page
+
+
+def test_every_file_the_extension_names_exists() -> None:
+    manifest = _json("manifest.json")
+    named = [
+        *_page().links,
+        manifest["action"]["default_popup"],
+        manifest["background"]["service_worker"],
+    ]
+    assert "popup.css" in named
+    assert "popup.js" in named
+    for name in named:
+        assert "://" not in name
+        assert (EXTENSION / name).is_file(), name
+
+
+def test_the_panel_has_the_controls_of_the_design() -> None:
+    page = _page()
+    ids = {
+        "bulb", "title", "notice", "language", "download", "subtitles-only", "jobs",
+        "translation", "port",
+    }  # fmt: skip
+    assert ids <= page.ids
+    assert page.radios["format"] == {"mp4", "mp3"}
+    assert page.radios["subtitles"] == {"none", "original", "translated"}
+    assert page.scripts
+    for script in page.scripts:
+        assert script.get("src")
+        assert script.get("type") == "module"
+    assert page.inline == []
+    html = (EXTENSION / "popup.html").read_text(encoding="utf-8")
+    assert re.search(r"\son\w+\s*=", html, re.IGNORECASE) is None
+    for name in ("popup.html", "popup.css"):
+        text = (EXTENSION / name).read_text(encoding="utf-8")
+        assert re.search(r"https?://", text) is None, name
 
 
 @pytest.mark.parametrize("lit", [True, False])
