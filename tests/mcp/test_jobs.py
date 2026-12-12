@@ -472,6 +472,48 @@ def test_a_waiting_translation_does_not_hold_up_other_jobs(
     assert desk.pending() == 1
 
 
+def test_jobs_that_need_no_assistant_pass_a_job_that_waits_for_it(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    desk = WorkDesk()
+    board = board_for(boards, Client(transport=FakeYouTube()), tmp_path, desk)
+    waiting = board.add(
+        {"video": VIDEO_ID, "output": "mp4", "subtitles": "translated", "language": "tr"}
+    )
+    wait_for(board, waiting["id"], "waiting_for_assistant")
+    later = board.add(
+        {"video": VIDEO_ID, "output": "subtitles", "subtitles": "translated", "language": "it"}
+    )
+    wait_for(board, later["id"], "waiting_for_assistant")
+    (tmp_path / f"{NAME}.mp3").write_bytes(b"a finished download")
+
+    there = board.add(
+        {"video": VIDEO_ID, "output": "mp3", "subtitles": "translated", "language": "fr"}
+    )
+    written = board.add(
+        {"video": VIDEO_ID, "output": "subtitles", "subtitles": "translated", "language": "de"}
+    )
+
+    skipped = wait_for(board, there["id"])
+    assert (skipped["state"], skipped["skipped"]) == ("done", True)
+    german = wait_for(board, written["id"])
+    assert german["state"] == "done", german
+    assert german["message"].endswith("nothing was translated")
+    assert job_of(board, waiting["id"])["state"] == "waiting_for_assistant"
+    # The assistant translates one job at a time, in the order the jobs were made.
+    assert job_of(board, later["id"])["state"] == "waiting_for_assistant"
+    assert board.assistant_jobs() == 2
+    work = take(desk)
+    assert work.job_id == waiting["id"]
+    assert board.assistant_jobs(excluding=work.job_id) == 1
+    desk.answer(work.work_id, upper(work))
+    assert take(desk).job_id == later["id"]
+    assert wait_for(board, waiting["id"])["state"] == "done"
+    assert board.assistant_jobs() == 1
+    board.cancel(later["id"])
+    assert board.assistant_jobs() == 0
+
+
 def test_a_second_equal_job_is_the_first_one(tmp_path: Path, boards: list[JobBoard]) -> None:
     board = board_for(boards, Client(transport=FakeYouTube()), tmp_path, start=False)
     request = {"video": VIDEO_ID, "output": "subtitles", "subtitles": "original"}

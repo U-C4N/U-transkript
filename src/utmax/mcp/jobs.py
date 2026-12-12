@@ -5,12 +5,13 @@ no subtitles, the video's own, or a translation. It reuses what the ``download``
 ``save_subtitles`` tools use, so file names, the download folder, the default subtitle track and
 the error texts are the same as there.
 
-Two worker threads run the jobs, each one job at a time in order. A job with a translation goes
-to the translation thread first: it uses a track written by people in the target language when
-the video has one, else the server's translator (``UTMAX_TRANSLATOR``), else the assistant
-through the :class:`~utmax.mcp.assistant.WorkDesk`. Every other job, and every job whose
-translation is finished, goes to the file thread. So a job that waits for the assistant does not
-hold up the others.
+Three worker threads run the jobs, each one job at a time in order. A job with a translation
+goes to the translation thread first: it makes the skip check, fetches the source and uses a
+track written by people in the target language when the video has one, else the server's
+translator (``UTMAX_TRANSLATOR``). Only a job that needs the assistant goes on to the assistant
+thread, which translates through the :class:`~utmax.mcp.assistant.WorkDesk` one job at a time,
+in the order the jobs were made. Every other job, and every job whose translation is finished,
+goes to the file thread. So a job that waits for the assistant does not hold up the others.
 
 Jobs live in memory; the newest ``KEEP`` are kept. The board logs to ``utmax.mcp.jobs``.
 """
@@ -93,6 +94,8 @@ class _Job:
     note: str | None = None
     # Whether the skip check was made, by the first thread that took the job.
     checked: bool = False
+    # Whether the job waits for the assistant or is being translated by it.
+    asks_assistant: bool = False
     source: Transcript | None = None
     translation: Transcript | None = None
 
@@ -125,7 +128,7 @@ class _Job:
 
 
 class JobBoard:
-    """The extension's jobs, their two worker threads, and the bridge's answers.
+    """The extension's jobs, their three worker threads, and the bridge's answers.
 
     Args:
         client: what downloads, fetches and translates.
@@ -153,27 +156,24 @@ class JobBoard:
         self._lock = threading.Lock()
         self._jobs: dict[str, _Job] = {}  # oldest first
         self._translations: queue.SimpleQueue[_Job | None] = queue.SimpleQueue()
+        self._assistant: queue.SimpleQueue[_Job | None] = queue.SimpleQueue()
         self._files: queue.SimpleQueue[_Job | None] = queue.SimpleQueue()
         self._threads: list[threading.Thread] = []
 
     def start(self) -> None:
-        """Start the two worker threads; works again after :meth:`close`."""
+        """Start the three worker threads; works again after :meth:`close`."""
         with self._lock:
             if self._threads:
                 return
             self._threads = [
                 threading.Thread(
-                    target=self._work,
-                    args=(self._translations, self._translate),
-                    name="utmax-jobs-translations",
-                    daemon=True,
-                ),
-                threading.Thread(
-                    target=self._work,
-                    args=(self._files, self._write),
-                    name="utmax-jobs-files",
-                    daemon=True,
-                ),
+                    target=self._work, args=(jobs, run), name=f"utmax-jobs-{name}", daemon=True
+                )
+                for name, jobs, run in (
+                    ("translations", self._translations, self._translate),
+                    ("assistant", self._assistant, self._assist),
+                    ("files", self._files, self._write),
+                )
             ]
             for thread in self._threads:
                 thread.start()
@@ -189,9 +189,10 @@ class JobBoard:
                 self._cancel(job)
             threads, self._threads = self._threads, []
             # Jobs added from now on wait in new queues for the next start().
-            for jobs in (self._translations, self._files):
+            for jobs in (self._translations, self._assistant, self._files):
                 jobs.put(None)
             self._translations = queue.SimpleQueue()
+            self._assistant = queue.SimpleQueue()
             self._files = queue.SimpleQueue()
         for thread in threads:
             if thread is not threading.current_thread():
@@ -214,6 +215,15 @@ class JobBoard:
             },
             "jobs": jobs,
         }
+
+    def assistant_jobs(self, *, excluding: str | None = None) -> int:
+        """How many jobs wait for the assistant or are being translated by it, apart from the
+        job ``excluding``."""
+        with self._lock:
+            return sum(
+                job.asks_assistant and not job.final and job.id != excluding
+                for job in self._jobs.values()
+            )
 
     def video(self, video: str) -> dict[str, Any]:
         """The ``GET /v1/videos/{video_id}`` answer: the video and its subtitle tracks, which
@@ -304,7 +314,9 @@ class JobBoard:
                 self._fail(job, error)
 
     def _translate(self, job: _Job) -> None:
-        """The translation thread: the skip check, the source, then its translation."""
+        """The translation thread: the skip check, the source, then a track written by people
+        or the server's translation; a job that needs the assistant goes on to its thread.
+        Nothing here waits for the assistant."""
         if job.output != "subtitles" and self._skipped(job, job.output):
             return
         self._update(job, message="fetching the subtitles")
@@ -317,13 +329,34 @@ class JobBoard:
             translation = written if isinstance(written, Transcript) else written.fetch()
             name = english_name(language) or language
             note = f"used the {name} subtitles written by people; nothing was translated"
+            self._translated(job, source, translation, note)
         elif self._server_translate is not None:
             self._update(job, state="translating", message="translating")
-            translation = self._server_translate(source, language)
-            note = None
+            self._translated(job, source, self._server_translate(source, language), None)
         else:
-            translation = self._ask_assistant(job, source, language)
-            note = None
+            with self._lock:
+                if job.final:
+                    return
+                job.source, job.asks_assistant = source, True
+                self._set(job, "waiting_for_assistant", message="waiting for the assistant")
+                assistant = self._assistant
+            assistant.put(job)
+
+    def _assist(self, job: _Job) -> None:
+        """The assistant thread: the job's translation, written by the assistant."""
+        source = job.source
+        assert source is not None
+        try:
+            translation = self._ask_assistant(job, source, job.language or "")
+        finally:
+            with self._lock:
+                job.asks_assistant = False
+        self._translated(job, source, translation, None)
+
+    def _translated(
+        self, job: _Job, source: Transcript, translation: Transcript, note: str | None
+    ) -> None:
+        """The translation of ``job`` is ready: on to the file thread."""
         with self._lock:
             if job.final:
                 return
@@ -336,9 +369,11 @@ class JobBoard:
         """``source`` translated by the assistant, batch by batch through the desk."""
         prepared = source.merge_sentences() if source.is_generated else source
         total = sum(1 for segment in prepared if segment.text.strip())
-        self._update(job, state="waiting_for_assistant", message="waiting for the assistant")
 
         def translated(done: int) -> None:
+            if done >= total:
+                with self._lock:
+                    job.asks_assistant = False
             self._update(
                 job,
                 state="translating",
