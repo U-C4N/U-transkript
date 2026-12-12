@@ -113,8 +113,10 @@ utmax library  ->  YouTube, files in the download folder
 
 The bridge is a small HTTP server inside the `utmax-mcp` process, in the `utmax.mcp` package.
 
-- It starts and stops with the MCP server. It is on by default; `UTMAX_EXTENSION=0` turns it
-  off, and then no socket is opened. `UTMAX_EXTENSION_PORT` changes the port (default 47813).
+- It starts and stops with the MCP server. The `utmax-mcp` command has it on by default;
+  `UTMAX_EXTENSION=0` turns it off, and then no socket is opened. `UTMAX_EXTENSION_PORT`
+  changes the port (default 47813). In code it is one setting, `Config.extension_port`, whose
+  default `None` means off, so a `Config()` made by hand opens no socket.
 - It listens on `127.0.0.1` only, bound exclusively.
 - When the port is taken (usually by the `utmax-mcp` of another session) the process keeps
   trying every few seconds, so it takes over when the other one exits. A process that does not
@@ -177,6 +179,8 @@ States: `queued`, `waiting_for_assistant`, `translating`, `downloading`, `done`,
   The assistant translates one job at a time, in the order the jobs were made.
 - A job can be cancelled in every state that is not final. Cancelling a running download keeps
   its partial files, so a later job resumes it.
+- Posting a job equal to one that is not finished (the same video, output, subtitles and
+  language) answers with that job and makes no second one, so a double click is harmless.
 - Jobs live in memory. The newest 20 are kept.
 
 ### 5.5 The MCP tools for the assistant
@@ -228,9 +232,9 @@ fails with a timeout, call it again with a smaller `wait_seconds`; go on until t
 to stop. With `UTMAX_TRANSLATOR` set the paragraph says instead that the server translates for
 the extension by itself.
 
-`assistant_listening` in the status is true while an `extension_next` call waits, while a
-piece of work is handed out and unanswered, and for 120 seconds after the last call of either
-tool ended.
+`assistant_listening` in the status is true while an `extension_next` call waits, for 600
+seconds after a piece of work was handed out and is still unanswered, and for 120 seconds
+after the last call of either tool ended.
 
 ### 5.6 The extension
 
@@ -260,7 +264,8 @@ and no packages.
   links). In a tab without a YouTube video the controls are disabled and the panel says to
   open one; the bulb still shows the connection.
 - It asks `GET /v1/status` every second while it is open. The bulb is lit when the last
-  request succeeded. When `protocol` is not 1, the panel says which side to update.
+  request succeeded, the answer's `name` is "utmax" and its `protocol` is 1. With another
+  `protocol` the bulb stays off and the panel says which side to update.
 - The bulb is off: every control is disabled, and the panel says that `utmax-mcp` is not
   running and that starting the assistant starts it.
 - The title and the tracks come from `GET /v1/videos/{video_id}`. A video without subtitles
@@ -282,7 +287,8 @@ and no packages.
   alarm.
 - The port can be changed in the extension (default 47813).
 - All text is English. The panel follows the system's light or dark mode.
-- The icons are produced by a script or drawn at runtime; nobody has to draw them by hand.
+- The icons are PNG files that a script in `scripts/` draws (a lit and a grey bulb in four
+  sizes); nobody has to draw them by hand.
 
 ### 5.7 The languages
 
@@ -330,7 +336,7 @@ and a Python test checks.
   section 5.6).
 - JavaScript: the logic without the browser (URL to video ID, status to what the panel shows,
   the bridge client with a fake `fetch`) is tested with `node --test`, Node's built-in runner.
-  CI gets a job for it, with its action pinned by commit like the others.
+  CI gets a job for it that uses the Node the runner already has, so no new action is added.
 - By hand in Chrome, as a checklist in the docs: loading the extension, the bulb on and off,
   MP4, MP3, original subtitles, translated subtitles through an assistant, cancelling, a file
   that is already there, a second session, and a web page that cannot reach the bridge.
