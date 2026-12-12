@@ -233,13 +233,21 @@ lines it has translated already show, so the first ones appear after its first b
 translation made for a download or for "Subtitles only" shows on the player as well, and the
 checkbox "Show translated subtitles on the video" turns them off and on. The extension keeps
 the whole translations of the last 10 videos, so they show again while `utmax-mcp` is not
-running.
+running. Lines show on watch pages (`youtube.com/watch` and `/live/`), not on Shorts, where
+"Show on video" is disabled.
+
+A translation is made once per video and language: a job that needs one uses the whole
+translation an earlier job of the same video and language made, while that job is among the
+last 20 the server remembers, and asks the assistant nothing ("used the translation made
+earlier"). So "Download" after "Show on video", or the other way round, finishes without the
+assistant.
 
 For this the extension reads YouTube's pages: when you reload it after an update, Chrome asks
 whether utmax may read and change your data on www.youtube.com; allow it, or the button does
-nothing. Reload the YouTube tabs that were open once, so the new extension reaches them, and
-restart your assistant, so it starts the new `utmax-mcp` (an older one answers, but shows
-nothing on the player).
+nothing. Reload the YouTube tabs that were open once, so the new extension reaches them; the
+panel says so when "Show on video" cannot reach the tab. Restart your assistant too, so it
+starts the new `utmax-mcp`: an older one refuses "Show on video", and the panel says that it is
+older than the extension.
 
 **The bridge.** The extension talks to `utmax-mcp` over HTTP on `127.0.0.1:47813`. The bridge
 listens on that loopback address only and serves only browser extensions: web pages are

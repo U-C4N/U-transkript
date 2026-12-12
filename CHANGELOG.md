@@ -26,7 +26,9 @@ or translated subtitles, through the MCP server your assistant already runs.
     shows there too, the checkbox "Show translated subtitles on the video" hides and shows
     them, and the whole translations of the last 10 videos are kept in the browser, so they
     show again while `utmax-mcp` is not running. For this the extension reads
-    www.youtube.com, which Chrome asks for when it is reloaded;
+    www.youtube.com, which Chrome asks for when it is reloaded. Lines show on watch pages, not
+    on Shorts. The panel asks for a YouTube tab that was open before the extension was loaded
+    to be reloaded, and says when the running `utmax-mcp` is older than the extension;
   - plain JavaScript with no packages and no build step; it does no work itself and stores no
     keys.
 - A bridge in `utmax-mcp` for the extension: a small HTTP server on `127.0.0.1:47813` that
@@ -34,7 +36,13 @@ or translated subtitles, through the MCP server your assistant already runs.
   When a second session starts, the first one keeps the port and the second takes it over
   when the first ends.
   - `UTMAX_EXTENSION=0` turns it off, and the server opens no port;
-  - `UTMAX_EXTENSION_PORT` moves it to another port.
+  - `UTMAX_EXTENSION_PORT` moves it to another port;
+  - a job's `output` may be `"player"`: it translates and writes no file, and
+    `GET /v1/videos/{video_id}/subtitles` answers the translated lines to show on the player,
+    also those of a translation that is half done;
+  - a job that needs a translation uses the whole translation an earlier job of the same video
+    and language made, while that job is among the last 20 the server remembers, and asks the
+    assistant nothing ("used the translation made earlier").
 - Two MCP tools, `extension_next` and `extension_deliver`, through which the assistant
   translates for the extension without an API key. Say *serve the utmax extension* to it: it
   waits for work, translates each batch of lines with the library's own engine and answers it.
