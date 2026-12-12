@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from collections.abc import Iterator
@@ -879,7 +880,8 @@ def test_a_player_job_shows_the_translation_and_writes_no_file(
     assert (done["path"], done["files"], done["skipped"]) == (None, [], False)
     assert done["title"] == TITLE
     assert translator.requests
-    assert list(tmp_path.iterdir()) == [existing]
+    # Only the saved translation is written (spec section 5.9).
+    assert sorted(tmp_path.iterdir()) == [existing, tmp_path / "translations"]
     assert existing.read_bytes() == b"a finished download"
     assert youtube.media.requests == []
 
@@ -1117,3 +1119,253 @@ def test_the_newest_translation_with_lines_is_answered(
     assert (newer["job_id"], newer["language"]) == (french["id"], "fr")
     assert (newer["complete"], newer["pending"]) == (True, False)
     assert all(cue["text"].startswith("fr ") for cue in newer["cues"])
+
+
+# Saved translations (spec section 5.9).
+
+USED_SAVED = "used the saved translation"
+
+
+def saved_files(directory: Path) -> list[str]:
+    folder = directory / "translations"
+    return sorted(path.name for path in folder.iterdir()) if folder.is_dir() else []
+
+
+def refuse(source: Transcript, language: str) -> Transcript:
+    raise AssertionError("the translator was asked")
+
+
+def translated_first(
+    boards: list[JobBoard], directory: Path, *languages: str, youtube: FakeYouTube | None = None
+) -> list[dict[str, Any]]:
+    """Translate the video into ``languages`` for the player on a board of its own, which
+    saves the translations in ``directory``; the cues of the last one."""
+    client = Client(transport=youtube or FakeYouTube())
+    board = board_for(
+        boards, client, directory, server_translate=server_translate(client, FakeTranslator())
+    )
+    for language in languages or ("tr",):
+        job = wait_for(board, board.add({**PLAYER, "language": language})["id"])
+        assert job["state"] == "done", job
+    cues: list[dict[str, Any]] = board.subtitles(VIDEO_ID)["cues"]
+    board.close()
+    return cues
+
+
+def test_a_translation_by_the_server_translator_is_saved(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    cues = translated_first(boards, tmp_path)
+
+    assert saved_files(tmp_path) == [f"{NAME}.tr.srt"]
+    text = (tmp_path / "translations" / f"{NAME}.tr.srt").read_text(encoding="utf-8")
+    assert "WE'RE NO STRANGERS TO LOVE" in text
+    assert cues
+
+
+def test_a_translation_through_the_desk_is_saved(tmp_path: Path, boards: list[JobBoard]) -> None:
+    desk = WorkDesk()
+    board = board_for(boards, Client(transport=LongCaptions(150)), tmp_path, desk)
+    job = board.add({**PLAYER, "output": "subtitles"})
+    for _ in range(2):
+        work = take(desk)
+        desk.answer(work.work_id, upper(work))
+
+    done = wait_for(board, job["id"])
+
+    assert done["state"] == "done", done
+    assert saved_files(tmp_path) == [f"{NAME}.tr.srt"]
+    saved = (tmp_path / "translations" / f"{NAME}.tr.srt").read_text(encoding="utf-8")
+    assert saved == Path(done["path"]).read_text(encoding="utf-8")
+    assert "LINE 149" in saved
+
+
+def test_tracks_from_youtube_are_not_saved(tmp_path: Path, boards: list[JobBoard]) -> None:
+    desk = WorkDesk()
+    board = board_for(boards, Client(transport=FakeYouTube()), tmp_path, desk)
+    generated = board_for(boards, Client(transport=GeneratedCaptions(2)), tmp_path, desk)
+
+    written = wait_for(board, board.add({**PLAYER, "language": "de"})["id"])
+    own = wait_for(generated, generated.add({**PLAYER, "language": "en"})["id"])
+
+    assert written["message"] == (
+        "used the German subtitles written by people; nothing was translated"
+    )
+    assert own["message"] == ALREADY_IN_ENGLISH
+    assert saved_files(tmp_path) == []
+    assert desk.take(0.05) is None
+
+
+def test_a_save_that_fails_does_not_fail_the_job(
+    tmp_path: Path, boards: list[JobBoard], job_log: pytest.LogCaptureFixture
+) -> None:
+    (tmp_path / "translations").write_text("not a folder", encoding="utf-8")
+    client = Client(transport=FakeYouTube())
+    board = board_for(
+        boards, client, tmp_path, server_translate=server_translate(client, FakeTranslator())
+    )
+
+    done = wait_for(board, board.add(PLAYER)["id"])
+
+    assert done["state"] == "done", done
+    assert done["message"] == "showing on the video"
+    assert board.subtitles(VIDEO_ID)["complete"] is True
+    warned = [record for record in job_log.records if record.name == "utmax.mcp.translations"]
+    assert [record.levelno for record in warned] == [logging.WARNING]
+
+
+def test_a_new_board_shows_the_saved_translation_without_asking_youtube(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    cues = translated_first(boards, tmp_path)
+    youtube = FakeYouTube()
+    board = board_for(boards, Client(transport=youtube), tmp_path, server_translate=refuse)
+
+    done = wait_for(board, board.add(PLAYER)["id"])
+
+    assert done["state"] == "done", done
+    assert done["message"] == USED_SAVED
+    assert (done["path"], done["files"], done["title"]) == (None, [], TITLE)
+    assert youtube.api.requests == []
+    answer = board.subtitles(VIDEO_ID)
+    assert (answer["job_id"], answer["language"]) == (done["id"], "tr")
+    assert (answer["complete"], answer["pending"]) == (True, False)
+    assert answer["cues"] == cues
+
+
+@pytest.mark.parametrize("output", ["subtitles", "mp3"])
+def test_a_new_board_writes_the_saved_translation(
+    tmp_path: Path, boards: list[JobBoard], output: str
+) -> None:
+    translated_first(boards, tmp_path)
+    youtube = FakeYouTube()
+    client = Client(transport=youtube)
+    client._downloads = FakeFFmpegRuns().service(youtube)
+    desk = WorkDesk()
+    board = board_for(boards, client, tmp_path, desk, server_translate=refuse)
+
+    done = wait_for(board, board.add({**PLAYER, "output": output})["id"])
+
+    assert done["state"] == "done", done
+    assert done["message"] == USED_SAVED
+    srt = tmp_path / f"{NAME}.tr.srt"
+    assert str(srt) in done["files"]
+    assert srt.read_text(encoding="utf-8") == (
+        tmp_path / "translations" / f"{NAME}.tr.srt"
+    ).read_text(encoding="utf-8")
+    assert done["title"] == TITLE
+    assert desk.take(0.01) is None
+
+
+def test_a_new_board_puts_the_saved_translation_next_to_the_original_track_in_an_mp4(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    cues = translated_first(boards, tmp_path, youtube=LongCaptions(3))
+    board = board_for(boards, Client(transport=LongCaptions(3)), tmp_path, server_translate=refuse)
+
+    done = wait_for(board, board.add({**PLAYER, "output": "mp4"})["id"])
+
+    assert done["state"] == "done", done
+    assert done["message"] == USED_SAVED
+    assert done["title"] == TITLE
+    path = Path(done["path"])
+    english, turkish = subtitle_tracks(path)
+    assert [(english.extended_language, english.flags & 1)] == [("en", 0)]
+    assert [(turkish.extended_language, turkish.flags & 1)] == [("tr", 1)]
+    assert [cue["text"] for cue in cues] == ["LINE 0", "LINE 1", "LINE 2"]
+    assert texts(path, turkish) == ["LINE 0", "LINE 1", "LINE 2"]
+    assert texts(path, english) == ["Line 0", "Line 1", "Line 2"]
+
+
+def test_a_player_job_marks_its_saved_translation_as_used_last(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    translated_first(boards, tmp_path, "tr", "fr")
+    folder = tmp_path / "translations"
+    turkish, french = folder / f"{NAME}.tr.srt", folder / f"{NAME}.fr.srt"
+    os.utime(turkish, (1_000_000, 1_000_000))
+    os.utime(french, (2_000_000, 2_000_000))
+    board = board_for(boards, Client(transport=FakeYouTube()), tmp_path, server_translate=refuse)
+    assert [item["language"] for item in board.translations(VIDEO_ID)["translations"]] == [
+        "fr",
+        "tr",
+    ]
+
+    shown = wait_for(board, board.add(PLAYER)["id"])
+    assert shown["message"] == USED_SAVED
+    assert [item["language"] for item in board.translations(VIDEO_ID)["translations"]] == [
+        "tr",
+        "fr",
+    ]
+
+    # Also when the translation comes from the board.
+    os.utime(turkish, (1_000_000, 1_000_000))
+    again = wait_for(board, board.add(PLAYER)["id"])
+    assert again["message"] == "used the translation made earlier"
+    assert turkish.stat().st_mtime > 2_000_000
+    # A job that writes a file leaves the order alone.
+    os.utime(turkish, (1_000_000, 1_000_000))
+    written = wait_for(board, board.add({**PLAYER, "output": "subtitles"})["id"])
+    assert written["state"] == "done", written
+    assert turkish.stat().st_mtime == 1_000_000
+
+
+def test_the_subtitles_of_a_video_with_saved_translations(
+    tmp_path: Path, boards: list[JobBoard]
+) -> None:
+    translated_first(boards, tmp_path, "fr")
+    cues = translated_first(boards, tmp_path, "tr")
+    folder = tmp_path / "translations"
+    os.utime(folder / f"{NAME}.fr.srt", (1_000_000, 1_000_000))
+    youtube = FakeYouTube()
+    board = board_for(boards, Client(transport=youtube), tmp_path, start=False)
+
+    assert board.subtitles(VIDEO_ID) == {
+        **NO_SUBTITLES,
+        "language": "tr",
+        "complete": True,
+        "cues": cues,
+    }
+    # A job without lines yet: the saved translation, and the job is pending.
+    board.add({**PLAYER, "language": "it"})
+    assert board.subtitles(VIDEO_ID) == {
+        **NO_SUBTITLES,
+        "language": "tr",
+        "complete": True,
+        "pending": True,
+        "cues": cues,
+    }
+    assert youtube.api.requests == []
+    # A job with lines comes first.
+    board.start()
+    german = wait_for(board, board.add({**PLAYER, "language": "de"})["id"])
+    answer = board.subtitles(VIDEO_ID)
+    assert (answer["job_id"], answer["language"]) == (german["id"], "de")
+    # A file that has no cue counts as not saved.
+    (folder / f"{NAME}.tr.srt").write_text("no cue\n", encoding="utf-8")
+    other = board_for(boards, Client(transport=FakeYouTube()), tmp_path, start=False)
+    assert other.subtitles(VIDEO_ID)["language"] == "fr"
+
+
+def test_the_translations_of_a_video(tmp_path: Path, boards: list[JobBoard]) -> None:
+    youtube = FakeYouTube()
+    board = board_for(boards, Client(transport=youtube), tmp_path, start=False)
+    none: dict[str, Any] = {"video_id": VIDEO_ID, "showing": None, "translations": []}
+    assert board.translations(VIDEO_ID) == none
+    with pytest.raises(InvalidVideoId):
+        board.translations("not a video")
+
+    translated_first(boards, tmp_path, "tr", "fr")
+    folder = tmp_path / "translations"
+    os.utime(folder / f"{NAME}.tr.srt", (1_000_000, 1_000_000))
+
+    assert board.translations(f"https://youtu.be/{VIDEO_ID}") == {
+        "video_id": VIDEO_ID,
+        "showing": "fr",
+        "translations": [
+            {"language": "fr", "path": str(folder / f"{NAME}.fr.srt")},
+            {"language": "tr", "path": str(folder / f"{NAME}.tr.srt")},
+        ],
+    }
+    assert board.translations("aaaaaaaaaaa") == {**none, "video_id": "aaaaaaaaaaa"}
+    assert youtube.api.requests == []

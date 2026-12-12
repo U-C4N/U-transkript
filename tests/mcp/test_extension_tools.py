@@ -66,6 +66,9 @@ class Stub:
     def subtitles(self, video: str) -> dict[str, Any]:
         raise AssertionError("not asked")
 
+    def translations(self, video: str) -> dict[str, Any]:
+        raise AssertionError("not asked")
+
 
 @pytest.fixture
 def extensions() -> Iterator[list[Extension]]:
@@ -653,3 +656,49 @@ def test_ending_the_session_ends_a_waiting_extension_next_at_once(
     while extension.desk._waiting and time.monotonic() < deadline:
         time.sleep(0.01)
     assert extension.desk._waiting == 0
+
+
+def test_a_translation_is_there_for_the_next_server_on_the_same_folder(
+    extensions: list[Extension], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mcp_server, "NEXT_WAIT", 1.0)
+    player = {**TRANSLATED, "output": "player"}
+    server, extension = serve(extensions, Client(transport=LongCaptions(150)), tmp_path)
+
+    async def translate() -> dict[str, Any]:
+        async with MCPClient(server, raise_exceptions=True) as client:
+            job = await bridge(extension, "POST", "/v1/jobs", player)
+            work = output(await client.call_tool("extension_next", {"wait_seconds": 10}))["work"]
+            while work is not None:
+                answer = {"work_id": work["work_id"], "items": upper(work)}
+                work = output(await client.call_tool("extension_deliver", answer))["work"]
+            return await wait_for_job(extension, job["id"])
+
+    translated = anyio.run(translate)
+    assert translated["state"] == "done", translated
+
+    youtube = LongCaptions(150)
+    later, again = serve(extensions, Client(transport=youtube), tmp_path)
+
+    async def reopen() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        async with MCPClient(later, raise_exceptions=True) as client:
+            await client.list_tools()
+            listed = await bridge(again, "GET", f"/v1/videos/{VIDEO_ID}/translations")
+            shown = await bridge(again, "GET", f"/v1/videos/{VIDEO_ID}/subtitles")
+            job = await bridge(again, "POST", "/v1/jobs", player)
+            return listed, shown, await wait_for_job(again, job["id"])
+
+    listed, shown, done = anyio.run(reopen)
+
+    (saved,) = list((tmp_path / "translations").iterdir())
+    assert listed == {
+        "video_id": VIDEO_ID,
+        "showing": "tr",
+        "translations": [{"language": "tr", "path": str(saved)}],
+    }
+    assert (shown["job_id"], shown["language"]) == (None, "tr")
+    assert (shown["complete"], shown["pending"]) == (True, False)
+    assert [cue["text"] for cue in shown["cues"]] == [f"LINE {i}" for i in range(150)]
+    assert done["state"] == "done", done
+    assert done["message"] == "used the saved translation"
+    assert youtube.api.requests == []

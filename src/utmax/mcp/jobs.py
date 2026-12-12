@@ -6,7 +6,10 @@ no subtitles, the video's own, or a translation. It reuses what the ``download``
 the error texts are the same as there. A ``player`` job only translates, for YouTube's player:
 it writes no file, and :meth:`JobBoard.subtitles` answers its lines, also while the assistant
 is still translating them. A job that needs a translation uses the whole translation of an
-earlier job of the same video and language when the board has one.
+earlier job of the same video and language when the board has one, else the translation saved
+in the download folder (:mod:`utmax.mcp.translations`) when there is one. Every translation a
+translator makes is saved there as soon as it is whole; :meth:`JobBoard.translations` lists the
+saved translations of a video.
 
 Three worker threads run the jobs, each one job at a time in order. A job with a translation
 goes to the translation thread first: it makes the skip check, fetches the source and uses a
@@ -24,7 +27,6 @@ from __future__ import annotations
 
 import logging
 import queue
-import re
 import threading
 import uuid
 from collections.abc import Callable, Mapping
@@ -45,6 +47,8 @@ from utmax.mcp.files import (
     progress_message,
     write_subtitles,
 )
+from utmax.mcp.translations import LANGUAGE_CODE as _LANGUAGE_CODE
+from utmax.mcp.translations import TranslationStore
 from utmax.models import Container, Progress, Segment, Track, TrackList, Transcript
 
 __all__ = ["KEEP", "PROTOCOL", "JobBoard", "ServerTranslate"]
@@ -68,8 +72,7 @@ _FINAL = frozenset({"done", "failed", "cancelled"})
 _ENDED_BADLY = frozenset({"failed", "cancelled"})
 _SHOWING = "showing on the video"
 _EARLIER = "used the translation made earlier"
-# A language code such as "tr", "pt-BR" or "zh-Hans", as the server's tools take it.
-_LANGUAGE_CODE = re.compile(r"[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*")
+_SAVED = "used the saved translation"
 # Seconds close() waits for a worker thread to stop.
 _JOIN_TIMEOUT = 5.0
 _UNEXPECTED = {
@@ -165,6 +168,8 @@ class JobBoard:
         self._desk = desk
         self._translator_name = translator_name
         self._server_translate = server_translate
+        # Used without the lock: it reads and writes files, and guards itself.
+        self._store = TranslationStore(directory)
         self._lock = threading.Lock()
         self._jobs: dict[str, _Job] = {}  # oldest first
         self._translations: queue.SimpleQueue[_Job | None] = queue.SimpleQueue()
@@ -276,7 +281,8 @@ class JobBoard:
 
         They come from the newest translation of the video, of a job that did not fail and was
         not cancelled, that has lines: its whole translation (``complete``) or the lines the
-        assistant answered so far. ``pending`` is true while such a job is unfinished and its
+        assistant answered so far. Without such a job they come from the saved translation used
+        last, with ``job_id`` null. ``pending`` is true while such a job is unfinished and its
         translation is not whole yet.
 
         Raises:
@@ -314,12 +320,42 @@ class JobBoard:
                     job_id=job.id, language=job.language, complete=job.translation is not None
                 )
                 break
+        # The files are read without the lock, which the status, asked every second, needs.
+        if answer["job_id"] is None:
+            saved = self._saved_translation(video_id)
+            if saved is not None:
+                found = [(cue.start, cue.end, cue.text) for cue in saved.segments]
+                answer.update(language=saved.language_code, complete=True)
         answer["cues"] = [
             {"start": round(start, 3), "end": round(end, 3), "text": text}
             for start, end, text in sorted(found, key=lambda cue: cue[0])
             if text.strip()
         ]
         return answer
+
+    def translations(self, video: str) -> dict[str, Any]:
+        """The ``GET /v1/videos/{video_id}/translations`` answer: the saved translations of the
+        video, used last first, and the language :meth:`subtitles` shows (``showing``). Asks
+        YouTube nothing.
+
+        Raises:
+            InvalidVideoId: ``video`` holds no video ID.
+        """
+        video_id = parse_video_id(video)
+        saved = self._store.saved(video_id)
+        return {
+            "video_id": video_id,
+            "showing": self.subtitles(video_id)["language"],
+            "translations": [{"language": item.language, "path": str(item.path)} for item in saved],
+        }
+
+    def _saved_translation(self, video_id: str) -> Transcript | None:
+        """The saved translation of ``video_id`` used last that can be read."""
+        for saved in self._store.saved(video_id):
+            translation = self._store.load(video_id, saved.language)
+            if translation is not None:
+                return translation
+        return None
 
     def add(self, request: Mapping[str, Any]) -> dict[str, Any]:
         """Make the job ``request`` asks for (``video``, ``output``, ``subtitles``,
@@ -377,20 +413,27 @@ class JobBoard:
                 self._fail(job, error)
 
     def _translate(self, job: _Job) -> None:
-        """The translation thread: the skip check, a translation made earlier, the source, then
-        a track written by people, the source itself when it is in the target language, or the
-        server's translation; a job that needs the assistant goes on to its thread. Nothing
-        here waits for the assistant."""
+        """The translation thread: the skip check, a translation made earlier, a saved
+        translation, the source, then a track written by people, the source itself when it is
+        in the target language, or the server's translation, which is saved; a job that needs
+        the assistant goes on to its thread. Nothing here waits for the assistant."""
         kind = _media(job.output)
         if kind is not None and self._skipped(job, kind):
             return
         if self._reused(job):
             return
+        language = job.language or ""
+        saved = self._store.load(job.video_id, language)
+        if saved is not None:
+            # Only a download asks YouTube, which names the job; the others take the file's name.
+            if kind is None:
+                self._update(job, title=saved.video.title)
+            self._translated(job, None, saved, _SAVED)
+            return
         self._update(job, message="fetching the subtitles")
         tracks = self._client.list_tracks(job.video_id)
         self._update(job, title=tracks.video.title)
         source = tracks.find().fetch()
-        language = job.language or ""
         name = english_name(language)
         written = _written_by_people(tracks, source, language)
         if written is not None:
@@ -402,7 +445,9 @@ class JobBoard:
             self._translated(job, source, source, note)
         elif self._server_translate is not None:
             self._update(job, state="translating", message="translating")
-            self._translated(job, source, self._server_translate(source, language), None)
+            translation = self._server_translate(source, language)
+            self._store.save(translation)
+            self._translated(job, source, translation, None)
         else:
             with self._lock:
                 if job.final:
@@ -413,8 +458,8 @@ class JobBoard:
             assistant.put(job)
 
     def _assist(self, job: _Job) -> None:
-        """The assistant thread: the job's translation, written by the assistant, unless a job
-        that was translated meanwhile made it already."""
+        """The assistant thread: the job's translation, written by the assistant and saved,
+        unless a job that was translated meanwhile made it already."""
         source = job.source
         assert source is not None
         try:
@@ -424,11 +469,13 @@ class JobBoard:
         finally:
             with self._lock:
                 job.asks_assistant = False
+        self._store.save(translation)
         self._translated(job, source, translation, None)
 
     def _reused(self, job: _Job) -> bool:
         """Whether ``job`` is taken care of: ended, or given the whole translation of another
-        job of the same video and language, whatever became of that job's files."""
+        job of the same video and language, whatever became of that job's files. That job may
+        have no source, when its translation was a saved one."""
         with self._lock:
             if job.final:
                 return True
@@ -446,20 +493,22 @@ class JobBoard:
             if earlier is None:
                 return False
             source, translation, title = earlier.source, earlier.translation, earlier.title
-        assert source is not None
         assert translation is not None
         self._update(job, title=title)
         self._translated(job, source, translation, _EARLIER)
         return True
 
     def _translated(
-        self, job: _Job, source: Transcript, translation: Transcript, note: str | None
+        self, job: _Job, source: Transcript | None, translation: Transcript, note: str | None
     ) -> None:
-        """The translation of ``job`` is ready: on to the file thread, or done for the player."""
+        """The translation of ``job`` is ready: on to the file thread, or done for the player,
+        which marks its saved translation as used last. ``source`` is ``None`` for a saved
+        translation; an ``.mp4`` fetches it then."""
         with self._lock:
             if job.final:
                 return
             job.source, job.translation, job.note = source, translation, note
+            files: queue.SimpleQueue[_Job | None] | None = None
             if job.output == "player":
                 self._set(
                     job,
@@ -470,10 +519,13 @@ class JobBoard:
                     files=[],
                     skipped=False,
                 )
-                return
-            self._set(job, "queued", progress=None, message="waiting for the download")
-            files = self._files
-        files.put(job)
+            else:
+                self._set(job, "queued", progress=None, message="waiting for the download")
+                files = self._files
+        if files is None:
+            self._store.touch(job.video_id, job.language or "")
+        else:
+            files.put(job)
 
     def _ask_assistant(self, job: _Job, source: Transcript, language: str) -> Transcript:
         """``source`` translated by the assistant, batch by batch through the desk."""
@@ -565,16 +617,17 @@ class JobBoard:
             return [], None
         if job.subtitles == "original":
             return [self._source(job)], None
-        source, translation = job.source, job.translation
-        assert source is not None
+        translation = job.translation
         assert translation is not None
-        shown = translation.language_code if job.output == "mp4" else None
+        if job.output != "mp4":
+            return [translation], None
+        # The original track stays, fetched now for a saved translation; the translation is
+        # the one shown.
+        source = self._source(job)
+        shown = translation.language_code
         if translation is source:
             return [source], shown
-        if job.output == "mp4":
-            # The original track stays; the translation is the one shown.
-            return [source, translation], shown
-        return [translation], None
+        return [source, translation], shown
 
     def _source(self, job: _Job) -> Transcript:
         """The spoken-language track of the job's video, written by people when there is one."""
