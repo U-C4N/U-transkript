@@ -72,6 +72,38 @@ a `utmax` server set up for all projects stays as it is elsewhere. Remove it aft
 - [ ] **The server translates:** with `UTMAX_TRANSLATOR` set, the line reads "server model
   <model>" and a translation starts at once without the assistant.
 
+## Subtitles on the player
+
+Before these checks, reload the extension (Chrome asks for access to www.youtube.com: allow
+it), reload the YouTube tab once, and restart the assistant so it runs `utmax-mcp` from this
+branch.
+
+- [ ] **Lines while translating:** "Show on video" with "Translate to" Turkish, the assistant
+  listening, on a video of several minutes: the job reads "Translating", the first Turkish
+  lines appear on the player after the first answered batch, in time with the speech, and the
+  rest fill in while the job runs. When it is done, the job reads "Showing on the video" with
+  no path, and no file is in the download folder.
+- [ ] **Seeking and speed:** jumping forward and back shows the line of the new moment at
+  once; at 2x speed the lines keep in time. Paused, the line stays.
+- [ ] **Full screen and theatre mode:** the lines show in both, bottom centre, sized with the
+  player, above the controls while they show and lower when they hide. Clicks on the video
+  still pause it, and the settings menu is not covered.
+- [ ] **An ad:** while an ad plays, no line shows; after it, the lines come back.
+- [ ] **The checkbox:** turning off "Show translated subtitles on the video" hides the lines
+  in the open YouTube tab at once; turning it on shows them again.
+- [ ] **Another video in the same tab:** clicking another video (and going back with the
+  browser's back button) shows no line of the first video; the second shows its own
+  translation, or none.
+- [ ] **A translation made before:** "Download" with "Translate to" Turkish of a video already
+  shown on the player asks the assistant nothing (the job says it used the translation made
+  earlier), and the other way round; a "Subtitles only" translation shows on the player too.
+- [ ] **Without utmax-mcp:** after the assistant quits, reloading the tab of a video translated
+  before still shows its translation.
+- [ ] **Not a watch page:** on the home page, a channel and a Short, nothing shows and the
+  page works as before. In the DevTools console of a YouTube tab no error of utmax appears.
+- [ ] **Reloading the extension:** after the extension is reloaded, a YouTube tab that was
+  open shows no error in its console; after reloading the tab the lines show again.
+
 ## Sessions and safety
 
 - [ ] **A second session:** a second assistant session starts its own `utmax-mcp`. The panel

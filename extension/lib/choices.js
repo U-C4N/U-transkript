@@ -1,6 +1,16 @@
-/** The panel's remembered choices (chrome.storage.local), checked against what is allowed. */
+/**
+ * The panel's remembered choices (chrome.storage.local), checked against what is allowed.
+ *
+ * The content script on YouTube reads them too, for the overlay and the port.
+ */
 
-export const DEFAULTS = { format: "mp4", subtitles: "original", language: "en", port: 47813 };
+export const DEFAULTS = {
+  format: "mp4",
+  subtitles: "original",
+  language: "en",
+  port: 47813,
+  overlay: true,
+};
 
 const FORMATS = ["mp4", "mp3"];
 const SUBTITLES = ["none", "original", "translated"];
@@ -22,5 +32,7 @@ export function normalizeChoices(stored, languages) {
     subtitles: SUBTITLES.includes(saved.subtitles) ? saved.subtitles : DEFAULTS.subtitles,
     language: codes.has(saved.language) ? saved.language : DEFAULTS.language,
     port: port(saved.port),
+    // The checkbox "Show translated subtitles on the video": on unless it was turned off.
+    overlay: saved.overlay !== false,
   };
 }

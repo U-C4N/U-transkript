@@ -156,9 +156,17 @@ label:has(input:disabled) {
 
 .actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   gap: 8px;
   margin: 12px 0 6px;
+}
+
+.overlay {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 0 6px;
 }
 
 button {

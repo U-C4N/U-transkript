@@ -153,3 +153,47 @@ test("only a missing answer or a server failure may pass by itself", () => {
   assert.equal(mayPass(new BridgeError("refused", { status: 403 })), false);
   assert.equal(mayPass(null), false);
 });
+
+test("subtitles asks GET /v1/videos/{id}/subtitles", async () => {
+  const answer = {
+    video_id: "aqz-KE-bpKQ",
+    job_id: "c585",
+    language: "en",
+    complete: false,
+    pending: true,
+    cues: [{ start: 0.079, end: 2.559, text: "Hello, and welcome back." }],
+  };
+  const { fetch, calls } = fakeFetch(() => json(answer));
+  assert.deepEqual(await createBridge({ fetch }).subtitles("aqz-KE-bpKQ"), answer);
+  assert.deepEqual(calls, [
+    {
+      url: "http://127.0.0.1:47813/v1/videos/aqz-KE-bpKQ/subtitles",
+      method: "GET",
+      headers: GET_HEADERS,
+      body: undefined,
+    },
+  ]);
+});
+
+test("subtitles of an older server without the route is null", async () => {
+  const withBody = fakeFetch(() => json({ error: { message: "Not found.", suggestion: null } }, 404));
+  assert.equal(await createBridge({ fetch: withBody.fetch }).subtitles("aqz-KE-bpKQ"), null);
+  const bare = fakeFetch(() => new Response("nope", { status: 404 }));
+  assert.equal(await createBridge({ fetch: bare.fetch }).subtitles("aqz-KE-bpKQ"), null);
+});
+
+test("a failure of subtitles is a BridgeError", async () => {
+  const error = { message: "Not a valid video ID.", suggestion: "Check the link." };
+  const refused = fakeFetch(() => json({ error }, 400));
+  await assert.rejects(createBridge({ fetch: refused.fetch }).subtitles("bad"), (thrown) => {
+    assert.ok(thrown instanceof BridgeError);
+    assert.equal(thrown.status, 400);
+    return true;
+  });
+  const offline = fakeFetch(() => Promise.reject(new TypeError("Failed to fetch")));
+  await assert.rejects(createBridge({ fetch: offline.fetch }).subtitles("aqz-KE-bpKQ"), (thrown) => {
+    assert.ok(thrown instanceof BridgeError);
+    assert.equal(thrown.status, 0);
+    return true;
+  });
+});

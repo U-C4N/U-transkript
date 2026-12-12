@@ -9,8 +9,14 @@ const LANGUAGES = [
   { code: "tr", name: "Turkish", native: "Türkçe" },
 ];
 
-test("the defaults are MP4, the video's own subtitles, English and the bridge's port", () => {
-  assert.deepEqual(DEFAULTS, { format: "mp4", subtitles: "original", language: "en", port: 47813 });
+test("the defaults are MP4, the video's own subtitles, English, the bridge's port and the overlay on", () => {
+  assert.deepEqual(DEFAULTS, {
+    format: "mp4",
+    subtitles: "original",
+    language: "en",
+    port: 47813,
+    overlay: true,
+  });
   assert.equal(DEFAULTS.port, DEFAULT_PORT);
 });
 
@@ -21,7 +27,7 @@ test("nothing stored gives the defaults", () => {
 });
 
 test("stored choices are kept", () => {
-  const stored = { format: "mp3", subtitles: "translated", language: "tr", port: 5000 };
+  const stored = { format: "mp3", subtitles: "translated", language: "tr", port: 5000, overlay: false };
   assert.deepEqual(normalizeChoices(stored, LANGUAGES), stored);
   assert.equal(normalizeChoices({ port: "5001" }, LANGUAGES).port, 5001);
   assert.equal(normalizeChoices({ subtitles: "none" }, LANGUAGES).subtitles, "none");
@@ -39,4 +45,12 @@ test("a port outside 1 to 65535 gives 47813", () => {
   }
   assert.equal(normalizeChoices({ port: 1 }, LANGUAGES).port, 1);
   assert.equal(normalizeChoices({ port: 65535 }, LANGUAGES).port, 65535);
+});
+
+test("the overlay is on unless it was stored as off", () => {
+  assert.equal(normalizeChoices({ overlay: false }, LANGUAGES).overlay, false);
+  assert.equal(normalizeChoices({ overlay: true }, LANGUAGES).overlay, true);
+  for (const overlay of [undefined, null, 0, "false", "no"]) {
+    assert.equal(normalizeChoices({ overlay }, LANGUAGES).overlay, true, String(overlay));
+  }
 });

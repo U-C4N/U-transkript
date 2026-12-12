@@ -3,11 +3,14 @@
  *
  * What shows is decided by lib/view.js. This file only fetches, stores, posts and puts the
  * model into the page. Text from the server or from YouTube is set with textContent only.
+ * After it posted a translation it tells the tab's content script, which shows the
+ * translation on YouTube's player.
  */
 
 import { createBridge, mayPass } from "./lib/bridge.js";
 import { DEFAULTS, normalizeChoices } from "./lib/choices.js";
 import { iconPaths } from "./lib/icons.js";
+import { REFRESH } from "./lib/messages.js";
 import { videoIdFromUrl } from "./lib/video.js";
 import { COPY, viewModel } from "./lib/view.js";
 
@@ -31,6 +34,8 @@ const page = {
   language: $("language"),
   download: $("download"),
   subtitlesOnly: $("subtitles-only"),
+  showOnVideo: $("show-on-video"),
+  overlay: $("overlay"),
   actionError: $("action-error"),
   jobs: $("jobs"),
   translation: $("translation"),
@@ -42,6 +47,7 @@ const page = {
 const state = {
   languages: [ENGLISH],
   choices: { ...DEFAULTS },
+  tabId: null,
   videoId: null,
   video: null,
   videoError: null,
@@ -93,10 +99,10 @@ function model() {
 
 // --- storage, tab and languages --------------------------------------------------------------
 
-async function activeTabUrl() {
+async function activeTab() {
   try {
     const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    return tab?.url ?? null;
+    return tab ?? null;
   } catch {
     return null;
   }
@@ -239,12 +245,38 @@ async function act(request) {
   }
 }
 
+/** Tells the tab's content script to ask for the subtitles now. */
+function refreshTab() {
+  if (state.tabId === null) {
+    return;
+  }
+  // A tab that was open before the extension was loaded has no content script: the README
+  // says to reload it once.
+  chrome.tabs.sendMessage(state.tabId, { type: REFRESH }).catch(() => {});
+}
+
+function post(body) {
+  act(async () => {
+    await state.actions.addJob(body);
+    if (body.subtitles === "translated") {
+      refreshTab();
+    }
+  });
+}
+
 function postJob(output, subtitles) {
   const body = { video: state.videoId, output, subtitles };
   if (subtitles === "translated") {
     body.language = state.choices.language;
   }
-  act(() => state.actions.addJob(body));
+  post(body);
+}
+
+function showOnVideo() {
+  if (!state.choices.overlay) {
+    choose({ overlay: true });
+  }
+  postJob("player", "translated");
 }
 
 function downloadAgain(id) {
@@ -261,7 +293,7 @@ function downloadAgain(id) {
   if (job.subtitles === "translated" && job.language) {
     body.language = job.language;
   }
-  act(() => state.actions.addJob(body));
+  post(body);
 }
 
 async function copyPath(id, path) {
@@ -430,6 +462,8 @@ function render() {
 
   page.download.disabled = !view.canDownload || state.posting;
   page.subtitlesOnly.disabled = !view.canSubtitlesOnly || state.posting;
+  page.showOnVideo.disabled = !view.canShowOnVideo || state.posting;
+  page.overlay.checked = state.choices.overlay;
   show(page.actionError, sentence(state.actionError));
 
   renderJobs(view.jobs);
@@ -461,6 +495,8 @@ page.download.addEventListener("click", () => {
 page.subtitlesOnly.addEventListener("click", () => {
   postJob("subtitles", model().subtitles);
 });
+page.showOnVideo.addEventListener("click", showOnVideo);
+page.overlay.addEventListener("change", () => choose({ overlay: page.overlay.checked }));
 
 page.jobs.addEventListener("click", (event) => {
   const button = event.target.closest("button[data-action]");
@@ -501,13 +537,14 @@ page.port.addEventListener("change", () => {
 
 async function start() {
   fillStaticText();
-  const [url, stored, languages] = await Promise.all([
-    activeTabUrl(),
+  const [tab, stored, languages] = await Promise.all([
+    activeTab(),
     storedChoices(),
     loadLanguages(),
   ]);
   state.languages = languages;
-  state.videoId = videoIdFromUrl(url);
+  state.tabId = typeof tab?.id === "number" ? tab.id : null;
+  state.videoId = videoIdFromUrl(tab?.url ?? null);
   state.choices = normalizeChoices(stored, languages);
   fillLanguages();
   page.port.value = String(state.choices.port);

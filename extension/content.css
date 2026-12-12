@@ -1,0 +1,48 @@
+/*
+ * The translated subtitles on YouTube's player. This file is injected into youtube.com, so
+ * every selector starts at #utmax-subtitles and nothing else of the page is touched.
+ * content.js sets --utmax-player-height and the data attributes.
+ */
+
+#utmax-subtitles {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: max(16px, 5%);
+  z-index: 60;
+  display: flex;
+  justify-content: center;
+  box-sizing: border-box;
+  padding: 0 5%;
+  pointer-events: none;
+  text-align: center;
+  font-size: clamp(14px, calc(var(--utmax-player-height, 360px) * 0.045), 44px);
+  transition: bottom 0.1s ease-out;
+}
+
+#utmax-subtitles[hidden] {
+  display: none;
+}
+
+#utmax-subtitles[data-controls="shown"] {
+  bottom: max(64px, 5%);
+}
+
+#utmax-subtitles[data-controls="shown"][data-size="big"] {
+  bottom: max(88px, 5%);
+}
+
+#utmax-subtitles > span {
+  display: inline-block;
+  max-width: 100%;
+  padding: 0.12em 0.45em;
+  border-radius: 4px;
+  background: rgba(8, 8, 8, 0.75);
+  color: #fff;
+  font-family: "YouTube Noto", Roboto, Arial, Helvetica, sans-serif;
+  font-weight: 400;
+  line-height: 1.3;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+}

@@ -206,6 +206,8 @@ On a video page, click the utmax icon. The panel shows the video's title and let
   or translated into a language from the list. A translated `.mp4` keeps the original track
   too, with the translation on by default.
 - **Download**, or **Subtitles only**, which writes just the `.srt`.
+- **Show on video**, which translates the subtitles into the chosen language and shows them on
+  YouTube's player, without writing a file.
 
 The panel shows the progress of every job, also after you close it and open it again, and the
 file's path when it is done. A file that is already there ends the job at once as "Already
@@ -224,6 +226,20 @@ assistant is not listening; downloads without a translation do not wait. In Code
 `tool_timeout_sec = 1800` above also covers the wait, which lasts up to 25 minutes per call.
 With `UTMAX_TRANSLATOR` set, the server translates at once instead, which is much faster for a
 long video, and you need not say anything.
+
+**On the player.** "Show on video" shows the translation on YouTube's own player, also in
+theatre and full-screen mode, in time with the video. While the assistant translates, the
+lines it has translated already show, so the first ones appear after its first batch. A
+translation made for a download or for "Subtitles only" shows on the player as well, and the
+checkbox "Show translated subtitles on the video" turns them off and on. The extension keeps
+the whole translations of the last 10 videos, so they show again while `utmax-mcp` is not
+running.
+
+For this the extension reads YouTube's pages: when you reload it after an update, Chrome asks
+whether utmax may read and change your data on www.youtube.com; allow it, or the button does
+nothing. Reload the YouTube tabs that were open once, so the new extension reaches them, and
+restart your assistant, so it starts the new `utmax-mcp` (an older one answers, but shows
+nothing on the player).
 
 **The bridge.** The extension talks to `utmax-mcp` over HTTP on `127.0.0.1:47813`. The bridge
 listens on that loopback address only and serves only browser extensions: web pages are

@@ -44,6 +44,9 @@ export const COPY = {
   copied: "Copied",
   settings: "Settings",
   port: "Port",
+  showOnVideo: "Show on video",
+  overlay: "Show translated subtitles on the video",
+  showing: "Showing on the video",
 };
 
 const RUNNING = new Set(["queued", "waiting_for_assistant", "translating", "downloading"]);
@@ -58,17 +61,33 @@ function sentence(error) {
   return [error.message, error.suggestion].filter(Boolean).join(" ") || null;
 }
 
+function jobLabel(job, skipped, showing) {
+  if (skipped) {
+    return COPY.already;
+  }
+  if (showing) {
+    return COPY.showing;
+  }
+  return COPY.states[job.state] ?? job.state;
+}
+
 function jobView(job) {
   const done = job.state === "done";
   const skipped = done && job.skipped === true;
+  // A player job writes no file: it is done when its translation shows on the video.
+  const player = job.output === "player";
+  const showing = done && player;
+  const label = jobLabel(job, skipped, showing);
+  const message = job.message ?? null;
   return {
     id: job.id,
     title: job.title || job.video_id,
-    label: skipped ? COPY.already : (COPY.states[job.state] ?? job.state),
+    label,
     percent: typeof job.progress === "number" ? Math.round(job.progress * 100) : null,
-    message: job.message ?? null,
+    // The server's "showing on the video" would repeat the label.
+    message: showing && message?.toLowerCase() === label.toLowerCase() ? null : message,
     canCancel: RUNNING.has(job.state),
-    path: done ? (job.path ?? null) : null,
+    path: done && !player ? (job.path ?? null) : null,
     error: job.state === "failed" ? sentence(job.error) : null,
     canRetry: skipped,
   };
@@ -101,6 +120,7 @@ function disconnected(notice, subtitles) {
     canOriginal: false,
     canDownload: false,
     canSubtitlesOnly: false,
+    canShowOnVideo: false,
     subtitles,
     translation: null,
     jobs: [],
@@ -143,6 +163,7 @@ export function viewModel({ link, videoId, video, videoError, choices }) {
     canOriginal,
     canDownload: canChoose && (loaded || subtitles === "none"),
     canSubtitlesOnly: canOriginal && subtitles !== "none",
+    canShowOnVideo: canOriginal && subtitles === "translated",
     subtitles,
     translation: translationLine(status.translation),
     jobs: jobViews(Array.isArray(status.jobs) ? status.jobs : [], videoId),

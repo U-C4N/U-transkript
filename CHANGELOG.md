@@ -20,6 +20,13 @@ or translated subtitles, through the MCP server your assistant already runs.
     progress and result of every job, also after it was closed;
   - a file that is already there ends the job at once, with "Download again" next to it;
   - a translated `.mp4` keeps the original track too, with the translation on by default;
+  - "Show on video" translates the subtitles and shows them on YouTube's player, without
+    writing a file, also in theatre and full-screen mode. While the assistant translates, the
+    lines translated already show. A translation made for a download or for "Subtitles only"
+    shows there too, the checkbox "Show translated subtitles on the video" hides and shows
+    them, and the whole translations of the last 10 videos are kept in the browser, so they
+    show again while `utmax-mcp` is not running. For this the extension reads
+    www.youtube.com, which Chrome asks for when it is reloaded;
   - plain JavaScript with no packages and no build step; it does no work itself and stores no
     keys.
 - A bridge in `utmax-mcp` for the extension: a small HTTP server on `127.0.0.1:47813` that

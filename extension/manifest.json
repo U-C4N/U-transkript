@@ -24,5 +24,26 @@
   "background": {
     "service_worker": "background.js",
     "type": "module"
-  }
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.youtube.com/*"],
+      "js": ["content.js"],
+      "css": ["content.css"],
+      "run_at": "document_idle"
+    }
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "lib/choices.js",
+        "lib/cues.js",
+        "lib/keep.js",
+        "lib/messages.js",
+        "lib/overlay.js",
+        "lib/video.js"
+      ],
+      "matches": ["https://www.youtube.com/*"]
+    }
+  ]
 }

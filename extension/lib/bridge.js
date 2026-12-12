@@ -33,7 +33,9 @@ export function mayPass(error) {
  *
  * status() never throws: it gives { connected: true, status } when utmax answered, and
  * { connected: false, status: null } for anything else. video(), addJob() and cancelJob()
- * give the parsed answer or throw a BridgeError.
+ * give the parsed answer or throw a BridgeError. subtitles() gives the answer of
+ * GET /v1/videos/{id}/subtitles, or null when the server has no such route (an older
+ * utmax-mcp answers 404), and throws a BridgeError for anything else that fails.
  */
 export function createBridge({ port = DEFAULT_PORT, fetch = globalThis.fetch, timeoutMs = 3000 } = {}) {
   const base = `http://127.0.0.1:${port}`;
@@ -107,6 +109,16 @@ export function createBridge({ port = DEFAULT_PORT, fetch = globalThis.fetch, ti
     },
     cancelJob(id) {
       return call("POST", `/v1/jobs/${encodeURIComponent(id)}/cancel`);
+    },
+    async subtitles(videoId) {
+      try {
+        return await call("GET", `/v1/videos/${encodeURIComponent(videoId)}/subtitles`);
+      } catch (error) {
+        if (error instanceof BridgeError && error.status === 404) {
+          return null;
+        }
+        throw error;
+      }
     },
   };
 }

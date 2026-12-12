@@ -22,6 +22,7 @@ EXTENSION = ROOT / "extension"
 SCRIPT = ROOT / "scripts" / "extension_icons.py"
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 SIZES = (16, 32, 48, 128)
+YOUTUBE = "https://www.youtube.com/*"
 
 # The design's section 5.7: English first, then these 60.
 LANGUAGE_CODES = {
@@ -88,7 +89,20 @@ def test_the_manifest_asks_for_no_more_than_the_design() -> None:
     }
     assert manifest["icons"] == {str(size): f"icons/on-{size}.png" for size in SIZES}
     assert manifest["background"] == {"service_worker": "background.js", "type": "module"}
-    assert "content_scripts" not in manifest
+    # The design's section 5.8: the content script needs no entry in permissions; Chrome asks
+    # for youtube.com through the content script's match.
+    assert manifest["content_scripts"] == [
+        {
+            "matches": [YOUTUBE],
+            "js": ["content.js"],
+            "css": ["content.css"],
+            "run_at": "document_idle",
+        }
+    ]
+    [resources] = manifest["web_accessible_resources"]
+    assert set(resources) == {"resources", "matches"}
+    assert resources["matches"] == [YOUTUBE]
+    assert all(name.startswith("lib/") for name in resources["resources"])
 
 
 def test_the_package_file_makes_the_scripts_modules() -> None:
@@ -152,9 +166,14 @@ def test_every_file_the_extension_names_exists() -> None:
         *_page().links,
         manifest["action"]["default_popup"],
         manifest["background"]["service_worker"],
+        *(name for script in manifest["content_scripts"] for name in script["js"]),
+        *(name for script in manifest["content_scripts"] for name in script["css"]),
+        *(name for entry in manifest["web_accessible_resources"] for name in entry["resources"]),
     ]
     assert "popup.css" in named
     assert "popup.js" in named
+    assert "content.js" in named
+    assert "content.css" in named
     for name in named:
         assert "://" not in name
         assert (EXTENSION / name).is_file(), name
@@ -164,7 +183,7 @@ def test_the_panel_has_the_controls_of_the_design() -> None:
     page = _page()
     ids = {
         "bulb", "title", "notice", "language", "download", "subtitles-only", "jobs",
-        "translation", "port",
+        "translation", "port", "show-on-video", "overlay",
     }  # fmt: skip
     assert ids <= page.ids
     assert page.radios["format"] == {"mp4", "mp3"}
@@ -194,3 +213,46 @@ def test_the_icons_are_what_the_script_draws(icons: ModuleType, lit: bool, size:
     assert len(zlib.decompress(data[41 : 41 + length])) == size * (size * 4 + 1)
     assert data == icons.render(lit, size)
     assert icons.render(lit, size) != icons.render(not lit, size)
+
+
+_IMPORT = re.compile(r"""^import\s.*?\sfrom\s+"(\./[^"]+)";""", re.MULTILINE | re.DOTALL)
+_LOAD = re.compile(r"""load\("([a-z]+)"\)""")
+
+
+def _module_imports(name: str) -> set[str]:
+    """The modules that the module `name` (a path in the extension) imports, as paths."""
+    text = (EXTENSION / name).read_text(encoding="utf-8")
+    folder = Path(name).parent
+    return {(folder / found).as_posix().removeprefix("./") for found in _IMPORT.findall(text)}
+
+
+def test_the_content_script_loads_only_web_accessible_modules() -> None:
+    content = (EXTENSION / "content.js").read_text(encoding="utf-8")
+    assert "import(chrome.runtime.getURL(`lib/${name}.js`))" in content
+    wanted = {f"lib/{name}.js" for name in _LOAD.findall(content)}
+    assert "lib/overlay.js" in wanted
+    # Every module the content script loads, and every module those import, must be
+    # web-accessible to youtube.com, or import() fails there.
+    seen: set[str] = set()
+    while wanted:
+        name = wanted.pop()
+        seen.add(name)
+        wanted |= _module_imports(name) - seen
+    [resources] = _json("manifest.json")["web_accessible_resources"]
+    assert set(resources["resources"]) == seen
+
+
+def test_the_content_scripts_css_touches_only_its_own_element() -> None:
+    css = (EXTENSION / "content.css").read_text(encoding="utf-8")
+    css = re.sub(r"/\*.*?\*/", "", css, flags=re.DOTALL)
+    selectors = re.findall(r"([^{}]+)\{", css)
+    assert selectors
+    for group in selectors:
+        for selector in group.split(","):
+            assert selector.strip().startswith("#utmax-subtitles"), selector
+
+
+def test_the_content_script_sets_no_html() -> None:
+    content = (EXTENSION / "content.js").read_text(encoding="utf-8")
+    for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write"):
+        assert sink not in content, sink

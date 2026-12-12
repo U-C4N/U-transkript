@@ -295,3 +295,53 @@ test("a lost connection clears the jobs", () => {
   assert.equal(lost.bulb, "off");
   assert.equal(lost.translation, null);
 });
+
+test("the copy of the player's subtitles", () => {
+  assert.equal(COPY.showOnVideo, "Show on video");
+  assert.equal(COPY.overlay, "Show translated subtitles on the video");
+  assert.equal(COPY.showing, "Showing on the video");
+});
+
+test("show on video needs a video with subtitles and translate to", () => {
+  const translated = { ...DEFAULTS, subtitles: "translated" };
+  assert.equal(view({ choices: translated }).canShowOnVideo, true);
+  assert.equal(view().canShowOnVideo, false);
+  assert.equal(view({ choices: { ...DEFAULTS, subtitles: "none" } }).canShowOnVideo, false);
+  assert.equal(view({ video: SILENT, choices: translated }).canShowOnVideo, false);
+  assert.equal(view({ video: null, choices: translated }).canShowOnVideo, false);
+  const videoError = { message: "Video unavailable.", suggestion: null };
+  assert.equal(view({ video: null, videoError, choices: translated }).canShowOnVideo, false);
+  assert.equal(view({ videoId: null, video: null, choices: translated }).canShowOnVideo, false);
+  assert.equal(view({ link: OFFLINE, choices: translated }).canShowOnVideo, false);
+  assert.equal(view({ link: link({ protocol: 2 }), choices: translated }).canShowOnVideo, false);
+});
+
+test("a player job that is done is showing on the video and has no path", () => {
+  const player = job({
+    output: "player",
+    subtitles: "translated",
+    language: "tr",
+    state: "done",
+    progress: 1,
+    path: null,
+    message: "showing on the video",
+  });
+  const [item] = view({ link: link({ jobs: [player] }) }).jobs;
+  assert.equal(item.label, "Showing on the video");
+  assert.equal(item.path, null);
+  assert.equal(item.message, null);
+  assert.equal(item.canRetry, false);
+  assert.equal(item.canCancel, false);
+  const reused = { ...player, message: "used the translation made earlier" };
+  const [again] = view({ link: link({ jobs: [reused] }) }).jobs;
+  assert.equal(again.label, "Showing on the video");
+  assert.equal(again.message, "used the translation made earlier");
+});
+
+test("a player job that runs shows its state like any other", () => {
+  const player = job({ output: "player", subtitles: "translated", language: "tr", state: "translating", progress: 0.5 });
+  const [item] = view({ link: link({ jobs: [player] }) }).jobs;
+  assert.equal(item.label, "Translating");
+  assert.equal(item.percent, 50);
+  assert.equal(item.canCancel, true);
+});
