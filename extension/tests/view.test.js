@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { DEFAULTS } from "../lib/choices.js";
-import { COPY, viewModel } from "../lib/view.js";
+import { BridgeError } from "../lib/bridge.js";
+import { actionErrorText, COPY, viewModel } from "../lib/view.js";
 
 const ID = "dQw4w9WgXcQ";
 const OTHER = "jNQXAC9IVRw";
@@ -55,6 +56,7 @@ function view(overrides) {
     video: VIDEO,
     videoError: null,
     choices: DEFAULTS,
+    playerPage: true,
     ...overrides,
   });
 }
@@ -314,6 +316,47 @@ test("show on video needs a video with subtitles and translate to", () => {
   assert.equal(view({ videoId: null, video: null, choices: translated }).canShowOnVideo, false);
   assert.equal(view({ link: OFFLINE, choices: translated }).canShowOnVideo, false);
   assert.equal(view({ link: link({ protocol: 2 }), choices: translated }).canShowOnVideo, false);
+});
+
+test("show on video is off where the overlay does not show, such as a Short", () => {
+  const translated = { ...DEFAULTS, subtitles: "translated" };
+  for (const playerPage of [false, undefined]) {
+    const model = view({ choices: translated, playerPage });
+    assert.equal(model.canShowOnVideo, false, String(playerPage));
+    assert.equal(model.canSubtitlesOnly, true);
+    assert.equal(model.canDownload, true);
+  }
+});
+
+test("a tab the content script does not reach asks to be reloaded", () => {
+  assert.equal(COPY.reloadTab, "Reload this YouTube tab to show the subtitles on it.");
+  assert.equal(view().notice, null);
+  assert.equal(view({ reloadTab: true }).notice, COPY.reloadTab);
+  const videoError = { message: "Video unavailable.", suggestion: null };
+  assert.equal(view({ reloadTab: true, video: null, videoError }).notice, "Video unavailable.");
+  assert.equal(view({ reloadTab: true, link: OFFLINE }).notice, COPY.notRunning);
+});
+
+test("an older utmax-mcp that refuses a player job is named as such", () => {
+  const player = { video: ID, output: "player", subtitles: "translated", language: "tr" };
+  const refused = new BridgeError("output must be mp4, mp3 or subtitles, not 'player'.", {
+    suggestion: 'Send "output" as "mp4", "mp3" or "subtitles".',
+    status: 400,
+  });
+  assert.equal(
+    COPY.olderServer,
+    "This utmax-mcp is older than the extension. Restart your AI assistant so it starts the new one.",
+  );
+  assert.equal(actionErrorText(refused, player), COPY.olderServer);
+  assert.equal(
+    actionErrorText(refused, { ...player, output: "mp4" }),
+    `output must be mp4, mp3 or subtitles, not 'player'. Send "output" as "mp4", "mp3" or "subtitles".`,
+  );
+  const other = new BridgeError("language is not supported.", { status: 400 });
+  assert.equal(actionErrorText(other, player), "language is not supported.");
+  assert.equal(actionErrorText(null, player), null);
+  assert.equal(actionErrorText(new Error("Clipboard blocked"), null), "Clipboard blocked");
+  assert.equal(actionErrorText("plain", null), "plain");
 });
 
 test("a player job that is done is showing on the video and has no path", () => {

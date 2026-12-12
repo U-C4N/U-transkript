@@ -5,6 +5,7 @@ import {
   choicesChanged,
   createFollower,
   MAX_FAILURES,
+  onPlayerPage,
   overlayText,
   POLL_MS,
   watchVideoId,
@@ -128,6 +129,22 @@ test("watchVideoId knows the watch and live pages and nothing else", () => {
     undefined,
   ]) {
     assert.equal(watchVideoId(url), null, String(url));
+  }
+});
+
+test("onPlayerPage is a watch or live page on www.youtube.com, where the overlay shows", () => {
+  assert.equal(onPlayerPage(`https://www.youtube.com/watch?v=${ID}`), true);
+  assert.equal(onPlayerPage(`https://www.youtube.com/live/${ID}`), true);
+  for (const url of [
+    `https://www.youtube.com/shorts/${ID}`,
+    `https://www.youtube.com/embed/${ID}`,
+    `https://m.youtube.com/watch?v=${ID}`,
+    `https://music.youtube.com/watch?v=${ID}`,
+    `https://youtu.be/${ID}`,
+    "https://www.youtube.com/",
+    null,
+  ]) {
+    assert.equal(onPlayerPage(url), false, String(url));
   }
 });
 

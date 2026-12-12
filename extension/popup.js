@@ -11,8 +11,9 @@ import { createBridge, mayPass } from "./lib/bridge.js";
 import { DEFAULTS, normalizeChoices } from "./lib/choices.js";
 import { iconPaths } from "./lib/icons.js";
 import { REFRESH } from "./lib/messages.js";
+import { onPlayerPage } from "./lib/overlay.js";
 import { videoIdFromUrl } from "./lib/video.js";
-import { COPY, viewModel } from "./lib/view.js";
+import { actionErrorText, COPY, viewModel } from "./lib/view.js";
 
 const POLL_MS = 1000;
 const STATUS_TIMEOUT_MS = 3000;
@@ -49,6 +50,10 @@ const state = {
   choices: { ...DEFAULTS },
   tabId: null,
   videoId: null,
+  // A watch page where the content script shows the subtitles on the player.
+  playerPage: false,
+  // The tab's content script did not answer: the tab was open before the extension loaded.
+  reloadTab: false,
   video: null,
   videoError: null,
   videoLoading: false,
@@ -59,6 +64,8 @@ const state = {
   actions: null,
   posting: false,
   actionError: null,
+  // The body of the job whose posting failed, if that is what failed.
+  actionRequest: null,
   copied: null,
   icon: null,
 };
@@ -75,13 +82,6 @@ function show(element, text) {
   element.hidden = text === null || text === undefined || text === "";
 }
 
-function sentence(error) {
-  if (!error) {
-    return null;
-  }
-  return [error.message, error.suggestion].filter(Boolean).join(" ") || String(error);
-}
-
 function rawJob(id) {
   const jobs = state.link.status?.jobs;
   return Array.isArray(jobs) ? jobs.find((job) => job.id === id) : undefined;
@@ -94,6 +94,8 @@ function model() {
     video: state.video,
     videoError: state.videoError,
     choices: state.choices,
+    playerPage: state.playerPage,
+    reloadTab: state.reloadTab,
   });
 }
 
@@ -227,17 +229,19 @@ function loadVideo(connected) {
     });
 }
 
-async function act(request) {
+async function act(request, body = null) {
   if (state.posting) {
     return;
   }
   state.posting = true;
   state.actionError = null;
+  state.actionRequest = null;
   render();
   try {
     await request();
   } catch (error) {
     state.actionError = error;
+    state.actionRequest = body;
   } finally {
     state.posting = false;
     render();
@@ -245,23 +249,32 @@ async function act(request) {
   }
 }
 
-/** Tells the tab's content script to ask for the subtitles now. */
-function refreshTab() {
+/**
+ * Tells the tab's content script to ask for the subtitles now.
+ *
+ * Chrome puts the content script only into tabs loaded after the extension was installed or
+ * reloaded; in a tab that was open before, nobody answers and nothing would show on the
+ * player, so on a watch page the panel asks for the tab to be reloaded.
+ */
+async function refreshTab() {
   if (state.tabId === null) {
     return;
   }
-  // A tab that was open before the extension was loaded has no content script: the README
-  // says to reload it once.
-  chrome.tabs.sendMessage(state.tabId, { type: REFRESH }).catch(() => {});
+  try {
+    await chrome.tabs.sendMessage(state.tabId, { type: REFRESH });
+    state.reloadTab = false;
+  } catch {
+    state.reloadTab = state.playerPage;
+  }
 }
 
 function post(body) {
   act(async () => {
     await state.actions.addJob(body);
     if (body.subtitles === "translated") {
-      refreshTab();
+      await refreshTab();
     }
-  });
+  }, body);
 }
 
 function postJob(output, subtitles) {
@@ -301,6 +314,7 @@ async function copyPath(id, path) {
     await navigator.clipboard.writeText(path);
   } catch (error) {
     state.actionError = error;
+    state.actionRequest = null;
     render();
     return;
   }
@@ -464,7 +478,7 @@ function render() {
   page.subtitlesOnly.disabled = !view.canSubtitlesOnly || state.posting;
   page.showOnVideo.disabled = !view.canShowOnVideo || state.posting;
   page.overlay.checked = state.choices.overlay;
-  show(page.actionError, sentence(state.actionError));
+  show(page.actionError, actionErrorText(state.actionError, state.actionRequest));
 
   renderJobs(view.jobs);
   show(page.translation, view.translation);
@@ -545,6 +559,7 @@ async function start() {
   state.languages = languages;
   state.tabId = typeof tab?.id === "number" ? tab.id : null;
   state.videoId = videoIdFromUrl(tab?.url ?? null);
+  state.playerPage = onPlayerPage(tab?.url ?? null);
   state.choices = normalizeChoices(stored, languages);
   fillLanguages();
   page.port.value = String(state.choices.port);

@@ -27,6 +27,14 @@ export function watchVideoId(url) {
 }
 
 /**
+ * Whether `url` is a page where the content script shows lines on the player: a watch or live
+ * page on www.youtube.com, the only host the manifest runs it on.
+ */
+export function onPlayerPage(url) {
+  return watchVideoId(url) !== null && new URL(url).hostname === "www.youtube.com";
+}
+
+/**
  * The text the overlay shows, or null to hide it.
  *
  * pageVideoId is the watch page's video (null off a watch page), cuesVideoId the video the

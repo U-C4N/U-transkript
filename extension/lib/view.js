@@ -47,6 +47,9 @@ export const COPY = {
   showOnVideo: "Show on video",
   overlay: "Show translated subtitles on the video",
   showing: "Showing on the video",
+  reloadTab: "Reload this YouTube tab to show the subtitles on it.",
+  olderServer:
+    "This utmax-mcp is older than the extension. Restart your AI assistant so it starts the new one.",
 };
 
 const RUNNING = new Set(["queued", "waiting_for_assistant", "translating", "downloading"]);
@@ -128,12 +131,36 @@ function disconnected(notice, subtitles) {
 }
 
 /**
+ * The sentence the panel shows for a failed action, or null.
+ *
+ * `request` is the body of the job that was posted, if any. A utmax-mcp started before the
+ * extension learned "Show on video" refuses its output; that is said plainly, since its own
+ * message would only list the outputs it knows.
+ */
+export function actionErrorText(error, request) {
+  if (!error) {
+    return null;
+  }
+  if (
+    error.status === 400 &&
+    request?.output === "player" &&
+    typeof error.message === "string" &&
+    error.message.startsWith("output must be")
+  ) {
+    return COPY.olderServer;
+  }
+  return sentence(error) || String(error);
+}
+
+/**
  * The panel's state.
  *
  * link is what bridge.status() returned; video the GET /v1/videos answer (null while it
  * loads); videoError the BridgeError of that request; choices the normalized choices.
+ * playerPage says whether the tab is a page where the subtitles show on the player (see
+ * onPlayerPage() in overlay.js), and reloadTab that the tab's content script did not answer.
  */
-export function viewModel({ link, videoId, video, videoError, choices }) {
+export function viewModel({ link, videoId, video, videoError, choices, playerPage, reloadTab }) {
   const choice = choices.subtitles;
   const status = link?.connected ? link.status : null;
   if (!status) {
@@ -153,6 +180,8 @@ export function viewModel({ link, videoId, video, videoError, choices }) {
     notice = COPY.openVideo;
   } else if (videoError) {
     notice = sentence(videoError);
+  } else if (reloadTab === true) {
+    notice = COPY.reloadTab;
   }
   return {
     bulb: "on",
@@ -163,7 +192,7 @@ export function viewModel({ link, videoId, video, videoError, choices }) {
     canOriginal,
     canDownload: canChoose && (loaded || subtitles === "none"),
     canSubtitlesOnly: canOriginal && subtitles !== "none",
-    canShowOnVideo: canOriginal && subtitles === "translated",
+    canShowOnVideo: canOriginal && subtitles === "translated" && playerPage === true,
     subtitles,
     translation: translationLine(status.translation),
     jobs: jobViews(Array.isArray(status.jobs) ? status.jobs : [], videoId),

@@ -100,9 +100,14 @@ branch.
 - [ ] **Without utmax-mcp:** after the assistant quits, reloading the tab of a video translated
   before still shows its translation.
 - [ ] **Not a watch page:** on the home page, a channel and a Short, nothing shows and the
-  page works as before. In the DevTools console of a YouTube tab no error of utmax appears.
+  page works as before; on a Short, "Show on video" is disabled. In the DevTools console of a
+  YouTube tab no error of utmax appears.
 - [ ] **Reloading the extension:** after the extension is reloaded, a YouTube tab that was
-  open shows no error in its console; after reloading the tab the lines show again.
+  open shows no error in its console. "Show on video" in it says "Reload this YouTube tab to
+  show the subtitles on it."; after reloading the tab the lines show.
+- [ ] **An older utmax-mcp:** with the assistant still running a `utmax-mcp` started before
+  this branch, "Show on video" says that utmax-mcp is older than the extension and to restart
+  the assistant.
 
 ## Sessions and safety
 

@@ -375,10 +375,18 @@ translation made for a download or for "Subtitles only" shows on the player as w
   video's translation shows again while `utmax-mcp` is not running. An answer of the server
   with lines replaces what is kept.
 - The choices gain `overlay` (true by default), which the checkbox sets.
-- "Show on video" is enabled when the video has subtitles and "Translate to" is chosen. It
-  posts `{video, output: "player", subtitles: "translated", language}`, turns the checkbox
-  on and tells the tab's content script. A done `player` job reads "Showing on the video"
-  and has no path.
+- "Show on video" is enabled when the video has subtitles, "Translate to" is chosen and the
+  tab is a watch page on www.youtube.com (not a Short). It posts
+  `{video, output: "player", subtitles: "translated", language}`, turns the checkbox on and
+  tells the tab's content script. A done `player` job reads "Showing on the video" and has
+  no path.
+- When the tab's content script does not answer (the tab was open before the extension was
+  loaded or reloaded), the panel says "Reload this YouTube tab to show the subtitles on it."
+  When an older `utmax-mcp` refuses the output `player`, it says that `utmax-mcp` is older
+  than the extension and to restart the assistant.
+- The content script keeps a whole translation once, not again at every poll that answers
+  the same one, and leaves the page alone for a video without lines. While the video plays
+  it looks again when the next line starts or ends, not at every frame.
 
 **Testing.** The server as the other jobs and routes, including the lines of a translation
 that is half done. In Node: finding the cue at a time, the bridge client's new call, the
