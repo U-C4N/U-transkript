@@ -1,0 +1,108 @@
+"""The Chrome extension's data files agree with the design and with the server."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import re
+import struct
+import zlib
+from pathlib import Path
+from types import ModuleType
+from typing import Any
+
+import pytest
+
+from utmax.core.languages import english_name
+
+ROOT = Path(__file__).resolve().parent.parent
+EXTENSION = ROOT / "extension"
+SCRIPT = ROOT / "scripts" / "extension_icons.py"
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+SIZES = (16, 32, 48, 128)
+
+# The design's section 5.7: English first, then these 60.
+LANGUAGE_CODES = {
+    "en", "af", "sq", "ar", "hy", "az", "bn", "bg", "my", "ca", "zh-Hans", "zh-Hant", "hr",
+    "cs", "da", "nl", "et", "fil", "fi", "fr", "ka", "de", "el", "gu", "he", "hi", "hu", "id",
+    "it", "ja", "kn", "kk", "ko", "lv", "lt", "mk", "ms", "ml", "mr", "ne", "no", "fa", "pl",
+    "pt", "pa", "ro", "ru", "sr", "sk", "sl", "es", "sw", "sv", "ta", "te", "th", "tr", "uk",
+    "ur", "uz", "vi",
+}  # fmt: skip
+LANGUAGE_CODE = re.compile(r"^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*$")
+
+
+def _json(name: str) -> Any:
+    return json.loads((EXTENSION / name).read_text(encoding="utf-8"))
+
+
+@pytest.fixture(scope="module")
+def icons() -> ModuleType:
+    spec = importlib.util.spec_from_file_location("extension_icons", SCRIPT)
+    assert spec is not None
+    assert spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_languages_are_english_and_sixty_more() -> None:
+    languages = _json("languages.json")
+    assert len(languages) == 61
+    assert languages[0] == {"code": "en", "name": "English", "native": "English"}
+    names = [language["name"] for language in languages[1:]]
+    assert names == sorted(names, key=str.casefold)
+    codes = [language["code"] for language in languages]
+    assert len(set(codes)) == len(codes)
+    assert set(codes) == LANGUAGE_CODES
+    for language in languages:
+        assert set(language) == {"code", "name", "native"}
+        assert LANGUAGE_CODE.match(language["code"])
+        assert english_name(language["code"]) == language["name"]
+        assert language["native"].strip()
+    native = {language["code"]: language["native"] for language in languages}
+    assert native["tr"] == "Türkçe"
+    assert native["de"] == "Deutsch"
+    assert native["ja"] == "日本語"
+    assert native["ar"] == "العربية"
+    assert native["zh-Hans"] == "简体中文"
+    assert native["zh-Hant"] == "繁體中文"
+
+
+def test_the_manifest_asks_for_no_more_than_the_design() -> None:
+    manifest = _json("manifest.json")
+    assert manifest["manifest_version"] == 3
+    assert manifest["name"] == "utmax"
+    assert manifest["version"] == "0.3.0"
+    assert re.fullmatch(r"\d+\.\d+\.\d+", manifest["version"])
+    assert isinstance(manifest["description"], str)
+    assert manifest["description"].strip()
+    assert manifest["permissions"] == ["activeTab", "alarms", "storage"]
+    assert manifest["host_permissions"] == ["http://127.0.0.1/*"]
+    assert manifest["action"] == {
+        "default_title": "utmax",
+        "default_popup": "popup.html",
+        "default_icon": {str(size): f"icons/off-{size}.png" for size in SIZES},
+    }
+    assert manifest["icons"] == {str(size): f"icons/on-{size}.png" for size in SIZES}
+    assert manifest["background"] == {"service_worker": "background.js", "type": "module"}
+    assert "content_scripts" not in manifest
+
+
+def test_the_package_file_makes_the_scripts_modules() -> None:
+    assert _json("package.json") == {"private": True, "type": "module"}
+
+
+@pytest.mark.parametrize("lit", [True, False])
+@pytest.mark.parametrize("size", SIZES)
+def test_the_icons_are_what_the_script_draws(icons: ModuleType, lit: bool, size: int) -> None:
+    name = f"{'on' if lit else 'off'}-{size}.png"
+    data = (EXTENSION / "icons" / name).read_bytes()
+    assert data.startswith(PNG_SIGNATURE)
+    assert data[12:16] == b"IHDR"
+    assert struct.unpack(">II", data[16:24]) == (size, size)
+    (length,) = struct.unpack(">I", data[33:37])
+    assert data[37:41] == b"IDAT"
+    assert len(zlib.decompress(data[41 : 41 + length])) == size * (size * 4 + 1)
+    assert data == icons.render(lit, size)
+    assert icons.render(lit, size) != icons.render(not lit, size)
