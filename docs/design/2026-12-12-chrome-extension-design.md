@@ -1,0 +1,376 @@
+# The Chrome extension and its bridge — design
+
+> Status: the approach and the design below were approved by the maintainer in conversation on
+> 2026-12-12. Milestone M14. The implementation plan lives in `docs/design/plans/`.
+
+## 1. Intent
+
+On a YouTube video page the user opens the extension's panel and, with one click, downloads the
+video (MP4) or its audio (MP3) in the highest quality, with the video's own subtitles or with
+subtitles translated into a language picked from a list.
+
+The extension does none of the work itself. It is a remote control for the `utmax-mcp` process
+that an AI assistant (Claude Code, Codex, Claude Desktop) already runs on the same machine. A
+light bulb in the panel is lit while the extension is connected to that process. Translations
+are written by the assistant in the user's session ("the harness translates"), not through an
+API key.
+
+Why: to use utmax from inside YouTube without typing a request to the assistant, and without
+paying for a separate API key for translation.
+
+This replaces the 2026-09-27 decision that the extension would be "subtitle/translation only"
+and would translate by itself with `core/translate/data/*`. The Chrome Web Store does not accept
+YouTube downloaders, so this extension is installed with "Load unpacked" and is not published
+there.
+
+## 2. Goals, non-goals, anti-goals
+
+Goals:
+
+1. The panel shows whether the extension is connected to `utmax-mcp` (the bulb), and everything
+   else is disabled while it is not.
+2. Download the video in the current tab as `.mp4` or `.mp3`, in the highest quality.
+3. Subtitles: none, the video's own, or translated into a target language. The language list
+   has English first and 60 more languages below it.
+4. The assistant translates through MCP tools. When `UTMAX_TRANSLATOR` is set, the server
+   translates instead, at once.
+5. The panel shows the progress and the result of every job, also after it was closed and
+   opened again.
+6. No web page can read or trigger anything through the bridge.
+
+Non-goals of this version:
+
+- Showing subtitles on top of the YouTube player.
+- Pickers for quality or resolution, other file types (`.mkv`, `.webm`, `.m4a`, `.mov`),
+  playlists and channels.
+- Publishing in the Chrome Web Store; Firefox and other browsers.
+- Waking an assistant that is not listening (see section 9).
+- Starting the download while the translation is still being written.
+- Keeping jobs after the server process ends.
+
+Anti-goals (a build that does any of these has failed, even if it works):
+
+- A web page can reach the bridge.
+- The extension talks to YouTube or to an AI provider itself, or stores API keys.
+- A new runtime dependency in `src/utmax`, or an npm package or build step in the extension.
+- The MCP server behaves differently for users who do not use the extension, apart from the
+  listening socket and the two new tools.
+
+## 3. Constraints
+
+- The rules in `CLAUDE.md`: standard library only in `src/utmax`, the library never prints,
+  `mypy --strict`, English everywhere, a `CHANGELOG.md` line, offline tests, coverage ≥ 90 %.
+- In MCP only the assistant calls the server; the server cannot give the assistant work. So a
+  click in the extension cannot wake the assistant: the assistant has to be waiting in a tool
+  call.
+- MCP clients limit long tool calls. Claude Code moves a call that takes more than 2 minutes to
+  the background and fails a call that is silent for 30 minutes. Codex has a tool timeout (the
+  README already recommends `tool_timeout_sec = 1800`).
+- Manifest V3: the service worker sleeps and the popup closes when it loses focus. So all state
+  lives in the server, and the extension polls.
+- On Windows a listening socket must be bound exclusively. With address reuse, two processes
+  can bind the same port there.
+- `.mp3` needs ffmpeg, as today.
+
+## 4. Approaches
+
+Three ways for a click in the extension to end in a translation were considered.
+
+1. **The listening assistant (picked).** The user tells the assistant once to serve the
+   extension. The assistant waits in a new tool, receives each translation request, translates
+   and hands the result back. No API key, works in every MCP client, and it is the flow the
+   maintainer described. The price: a translation request waits while no assistant listens, and
+   a long video takes minutes because the assistant writes every line.
+2. **The server runs the harness headless.** `utmax-mcp` would run `claude -p` for each batch.
+   One click and fast, but it works only with Claude Code, starts a process per batch and
+   breaks when the CLI changes. Not built now.
+3. **The server translates with an API key** (`UTMAX_TRANSLATOR`, exists since 0.2.0). The
+   fastest, but it needs a key. It costs nothing to keep: when it is set, extension jobs use
+   it.
+
+Ruled out: MCP sampling (deprecated in the 2026-07-28 specification, and Claude Code does not
+document support); Claude Code channels as the main path (a research preview that needs
+`--dangerously-load-development-channels` at every start and exists only in the CLI); Chrome
+native messaging (needs an installer and still a connection to the MCP process).
+
+The maintainer picked approach 1 with approach 3 kept, on 2026-12-12.
+
+## 5. Design
+
+### 5.1 Parts
+
+```
+YouTube tab
+   |  the tab's URL
+extension (popup + service worker)
+   |  HTTP + JSON on 127.0.0.1:47813          "the bridge"
+utmax-mcp process  <---- stdio, MCP ---->  assistant (Claude Code, Codex, Claude Desktop)
+   |
+utmax library  ->  YouTube, files in the download folder
+```
+
+### 5.2 The bridge
+
+The bridge is a small HTTP server inside the `utmax-mcp` process, in the `utmax.mcp` package.
+
+- It starts and stops with the MCP server. It is on by default; `UTMAX_EXTENSION=0` turns it
+  off, and then no socket is opened. `UTMAX_EXTENSION_PORT` changes the port (default 47813).
+- It listens on `127.0.0.1` only, bound exclusively.
+- When the port is taken (usually by the `utmax-mcp` of another session) the process keeps
+  trying every few seconds, so it takes over when the other one exits. A process that does not
+  hold the port answers the two extension tools with an error that says so.
+- Standard library only. It must not block the MCP event loop, and nothing is written to
+  stdout.
+- A request is served only when all of these hold, otherwise it gets 403 and no CORS headers:
+  - the `Host` header is `127.0.0.1:<port>` or `localhost:<port>`;
+  - the request has the header `X-Utmax-Extension: 1` (a web page cannot send it without a
+    preflight, and preflights of web origins are refused);
+  - an `Origin` header, when present, starts with `chrome-extension://`.
+- Bodies are JSON and at most 64 KiB. Errors are `{"error": {"message", "suggestion"}}`, with
+  the library's own message and suggestion where there is one.
+
+### 5.3 The bridge API (protocol 1)
+
+| Request | Answer |
+|---|---|
+| `GET /v1/status` | `name` ("utmax"), `version`, `protocol` (1), `download_dir`, `translation` (`mode`: "server" or "assistant"; `model`: the `UTMAX_TRANSLATOR` value or null; `assistant_listening`), `jobs` (the newest 20, newest first) |
+| `GET /v1/videos/{video_id}` | `video` (`video_id`, `title`, `channel`, `duration_seconds`) and `tracks` (`language_code`, `language`, `is_generated`) |
+| `POST /v1/jobs` | body: `video` (ID or URL), `output` ("mp4", "mp3" or "subtitles"), `subtitles` ("none", "original" or "translated"), `language` (required for "translated"), `overwrite` (default false). Answers 201 with the job. `output: "subtitles"` with `subtitles: "none"` is a 400. |
+| `POST /v1/jobs/{id}/cancel` | the job |
+
+A job has: `id`, `video_id`, `title`, `output`, `subtitles`, `language`, `state`, `progress`
+(0 to 1, or null), `message`, `path`, `files`, `skipped`, `error`, `created_at`.
+
+States: `queued`, `waiting_for_assistant`, `translating`, `downloading`, `done`, `failed`,
+`cancelled`. `message` names the phase in words, such as "downloading: 12.3 of 80.1 MB",
+"muxing" or "converting to MP3".
+
+### 5.4 Jobs
+
+- A job reuses the functions behind the `download` and `save_subtitles` tools, so file names,
+  the download folder, the default subtitle track and the error texts are the same as there.
+- "mp4" is always an `.mp4` in `quality="best"`. "mp3" is an `.mp3`. "subtitles" is an `.srt`.
+- An `.mp4` or `.mp3` that is already in the download folder ends the job at once as `done`
+  with `skipped: true`, before anything is translated. This is the check the `download` tool
+  makes, on the media file only. `overwrite: true` downloads it again. A "subtitles" job never
+  skips: it writes its `.srt` again, as `save_subtitles` does, so it is also the way to add a
+  translation to a file that is already there.
+- "original" means the spoken-language track, written by people when there is one: embedded in
+  the `.mp4`, an `.srt` next to the `.mp3`.
+- "translated" goes through these steps:
+  1. The server fetches the source transcript (the spoken language). A video without subtitles
+     fails here with the library's message.
+  2. When the video has a track written by people in the target language, that track is used
+     and nothing is translated. The job's message says so.
+  3. Otherwise, with `UTMAX_TRANSLATOR` set, the server translates as `translate_to` does
+     today (`translating`).
+  4. Otherwise the assistant translates (section 5.5). The job is `waiting_for_assistant`
+     until the assistant is handed its first batch, then `translating`.
+  5. An `.mp4` gets the original track and the translation, with the translation shown by
+     default. For this the job names the source language in `subtitles`; without it the
+     translation would replace the original track. An `.mp3` gets the translation as an
+     `.srt` next to it.
+- In `translating`, `progress` is the share of cues translated; in `downloading`, the share of
+  the download.
+- Jobs that need no translation, and jobs whose translation is finished, run one at a time in
+  the order they became ready. A job that waits for the assistant does not hold up the others.
+  The assistant translates one job at a time, in the order the jobs were made.
+- A job can be cancelled in every state that is not final. Cancelling a running download keeps
+  its partial files, so a later job resumes it.
+- Jobs live in memory. The newest 20 are kept.
+
+### 5.5 The MCP tools for the assistant
+
+The assistant is one more translator of the library's own engine. `utmax.mcp` gets a
+`Translator` subclass whose `generate_json` puts the batch it is given into a queue and blocks
+until the assistant has answered it through a tool. A job translates with
+`client.translate(source, language, model=<that translator>)` on its own thread, so the
+engine's batching, context lines, checking, retrying and joining are reused, and every cue is
+translated or the job fails. The translator works on one batch at a time and uses larger
+batches than the API translators (about 100 cues). The translation's `translator` is
+`"assistant"`, as for translations the assistant passes to `download` today.
+
+A piece of work is one batch: `work_id`, `job_id`, `video_id`, `title`, `cues_done`,
+`cues_total`, `rules` (the library's system prompt) and `request` (the engine's request
+document: `source_language`, `target_language`, `instructions`, `context_before`, `items`,
+`context_after`). The assistant never handles timing lines or whole subtitle files.
+
+Two new tools, always registered:
+
+- `extension_next(wait_seconds=1500)` waits for the next piece of work and returns `work`
+  (or null), `pending` (how many jobs wait for the assistant) and `note`.
+  - While it waits it sends a progress notification about every 15 seconds.
+  - When the wait ends without work it returns `work: null`, and the assistant calls it again.
+  - When it is called while a piece of work handed out earlier is still unanswered, that
+    piece is handed out again. This is how abandoned work comes back; there is no timer.
+  - When the client cancels the call, no work is lost.
+  - With `UTMAX_TRANSLATOR` set it returns at once with `work: null` and a `note` that the
+    server translates by itself.
+- `extension_deliver(work_id, items=None, error=None)` answers a piece of work.
+  - `items` is the answer in the engine's shape: one `{"id", "text"}` per item of the
+    request. It is checked at once with the engine's own check (the same IDs in the same
+    order, no empty text). When it fails, the tool error says what is wrong and the work
+    stays handed out, so the assistant corrects the answer and sends it again.
+  - It returns `work` and `pending` like `extension_next`: the next batch when one is ready
+    within a few seconds, else `work: null`. So a job of N batches takes about N calls.
+  - `error` fails the job with that text, for a translation the assistant cannot make.
+  - An unknown `work_id`, or one of a finished or cancelled job, is a tool error that says to
+    call `extension_next` again.
+
+Cancelling a job from the panel ends the blocked `generate_json` with a translation error, so
+the job's thread stops.
+
+The server's `instructions` gain a paragraph: when the user asks to serve (or listen to) the
+utmax browser extension, call `extension_next`; when it returns work, translate the `text` of
+every item of `request` as `rules` say and answer with `extension_deliver`; go on with the
+work that call returns, and call `extension_next` again when it returns none; when a call
+fails with a timeout, call it again with a smaller `wait_seconds`; go on until the user says
+to stop. With `UTMAX_TRANSLATOR` set the paragraph says instead that the server translates for
+the extension by itself.
+
+`assistant_listening` in the status is true while an `extension_next` call waits, while a
+piece of work is handed out and unanswered, and for 120 seconds after the last call of either
+tool ended.
+
+### 5.6 The extension
+
+It lives in `extension/` at the repository root: Manifest V3, plain JavaScript, no build step
+and no packages.
+
+- Permissions: `activeTab` (the current tab's URL when the user opens the panel), `storage`,
+  `alarms`, and the host permission `http://127.0.0.1/*`. No content script.
+- The panel is the toolbar popup:
+
+```
++ utmax --------------------- (bulb) connected +
+| Rick Astley - Never Gonna Give You Up        |
+|                                              |
+| Format     (o) MP4    ( ) MP3                |
+| Subtitles  ( ) None                          |
+|            (o) The video's own               |
+|            ( ) Translate to [English      v] |
+|                                              |
+| [ Download ]          [ Subtitles only ]     |
+| ########------- 62%  downloading             |
+| Translation: assistant is listening          |
++----------------------------------------------+
+```
+
+- On opening it reads the video ID from the tab's URL (watch, shorts, live, embed and youtu.be
+  links). In a tab without a YouTube video the controls are disabled and the panel says to
+  open one; the bulb still shows the connection.
+- It asks `GET /v1/status` every second while it is open. The bulb is lit when the last
+  request succeeded. When `protocol` is not 1, the panel says which side to update.
+- The bulb is off: every control is disabled, and the panel says that `utmax-mcp` is not
+  running and that starting the assistant starts it.
+- The title and the tracks come from `GET /v1/videos/{video_id}`. A video without subtitles
+  disables "The video's own" and "Translate to".
+- The language list: English first, a separator, then the 60 languages of section 5.7 in
+  alphabetical order, each as its English name and its own name, such as "Turkish (Türkçe)".
+  English is the default.
+- The last format, subtitle choice and language are remembered (`chrome.storage.local`).
+- "Download" posts a job with `output` "mp4" or "mp3". "Subtitles only" posts `output`
+  "subtitles" and is disabled with "None".
+- The job area shows the newest job of this video and every other running job: state,
+  progress bar and message, and "Cancel" while it runs. A finished job shows the file's path
+  with a "Copy" button; a failed one its message and suggestion; a skipped one "Already
+  downloaded" with "Download again".
+- The translation line reads one of: "server model <model>", "assistant is listening", or
+  "assistant is not listening" with what to say to it: *serve the utmax extension*.
+- The toolbar icon is grey while there is no connection and lit while there is. It is
+  refreshed by the open panel, at browser start, when a tab is activated and by a 30-second
+  alarm.
+- The port can be changed in the extension (default 47813).
+- All text is English. The panel follows the system's light or dark mode.
+- The icons are produced by a script or drawn at runtime; nobody has to draw them by hand.
+
+### 5.7 The languages
+
+English (`en`) first, then these 60, sorted by English name:
+
+Afrikaans `af`, Albanian `sq`, Arabic `ar`, Armenian `hy`, Azerbaijani `az`, Bengali `bn`,
+Bulgarian `bg`, Burmese `my`, Catalan `ca`, Chinese (Simplified) `zh-Hans`,
+Chinese (Traditional) `zh-Hant`, Croatian `hr`, Czech `cs`, Danish `da`, Dutch `nl`,
+Estonian `et`, Filipino `fil`, Finnish `fi`, French `fr`, Georgian `ka`, German `de`,
+Greek `el`, Gujarati `gu`, Hebrew `he`, Hindi `hi`, Hungarian `hu`, Indonesian `id`,
+Italian `it`, Japanese `ja`, Kannada `kn`, Kazakh `kk`, Korean `ko`, Latvian `lv`,
+Lithuanian `lt`, Macedonian `mk`, Malay `ms`, Malayalam `ml`, Marathi `mr`, Nepali `ne`,
+Norwegian `no`, Persian `fa`, Polish `pl`, Portuguese `pt`, Punjabi `pa`, Romanian `ro`,
+Russian `ru`, Serbian `sr`, Slovak `sk`, Slovenian `sl`, Spanish `es`, Swahili `sw`,
+Swedish `sv`, Tamil `ta`, Telugu `te`, Thai `th`, Turkish `tr`, Ukrainian `uk`, Urdu `ur`,
+Uzbek `uz`, Vietnamese `vi`.
+
+The list is one JSON file in `extension/` (code, English name, own name) that the panel loads
+and a Python test checks.
+
+## 6. Repository, documentation, release
+
+- The work happens on the local branch `m14-chrome-extension`. Nothing is pushed or merged
+  without the maintainer's word.
+- `CHANGELOG.md` gets a `0.3.0 — not yet released` section. The version number stays as it is
+  until the release.
+- `README.md` gets a "Chrome extension" section: installing with "Load unpacked", what the
+  panel does, the sentence to say to the assistant, the two new environment variables, and
+  that the extension is not in the Chrome Web Store.
+- `extension/` is not part of the wheel.
+
+## 7. Testing
+
+- Python, offline: the jobs and their states, the bridge over a real loopback socket on a free
+  port, every refusal rule of section 5.2, the two tools with a fake client as in `tests/mcp`
+  (a whole translation through `extension_next` and `extension_deliver`, a wrong answer that
+  is corrected, abandoned work that comes back, a cancelled job), the instructions text, and
+  the takeover of a taken port. No test uses the default port, and the existing tests that
+  start the server turn the bridge off or give it a free port.
+- `utmax.mcp` keeps to the rules `tests/mcp/test_package.py` checks: it uses utmax through
+  its public API and `utmax.core`, and importing `utmax.mcp` loads only the standard library.
+- A Python test reads the extension's language file (61 entries, English first, the rest
+  sorted by English name, unique codes that `utmax.core.languages` knows and that match the
+  server's language-code pattern) and the manifest (version 3, exactly the permissions of
+  section 5.6).
+- JavaScript: the logic without the browser (URL to video ID, status to what the panel shows,
+  the bridge client with a fake `fetch`) is tested with `node --test`, Node's built-in runner.
+  CI gets a job for it, with its action pinned by commit like the others.
+- By hand in Chrome, as a checklist in the docs: loading the extension, the bulb on and off,
+  MP4, MP3, original subtitles, translated subtitles through an assistant, cancelling, a file
+  that is already there, a second session, and a web page that cannot reach the bridge.
+
+## 8. Risks
+
+| Risk | What is done about it |
+|---|---|
+| A long `extension_next` wait may not return to the assistant in some client (Claude Code moves calls over 2 minutes to the background) | `wait_seconds` is an argument with one default constant; the instructions tell the assistant to shorten it after a timeout; the checklist tries it in Claude Code |
+| Chrome's local-network checks may ask for a permission before the popup can reach `127.0.0.1` | The checklist tries it; the README documents what Chrome asks |
+| The assistant translates a long video slowly | The panel shows the state; `UTMAX_TRANSLATOR` is the fast path and is used when set |
+| The port is taken by another program | `UTMAX_EXTENSION_PORT` and the port setting in the extension |
+| Another installed extension can use the bridge | Accepted: it can only start downloads into the download folder; pinning the extension's ID is a later hardening |
+
+## 9. Later
+
+Waking the assistant without it listening (Claude Code channels, or `claude -p` as a
+translator); YouTube's own machine translation (`youtube_translation`) as an instant choice
+when no assistant listens; subtitles on the YouTube player; downloading while the translation is written; a
+quality picker; pinning the extension's ID; a zip of the extension in GitHub releases; Firefox.
+
+## 10. Calls made by the designer
+
+The maintainer approved the approach, the panel and the rules of section 5.6. These calls
+were made while writing the design and are his to overturn:
+
+- The bridge is on by default, on port 47813.
+- The panel is the toolbar popup, not a side panel.
+- The 60 languages of section 5.7, and showing each with its own name.
+- A track written by people in the target language is used instead of a translation.
+- An `.mp4` with a translation keeps the original track as well.
+- The skip check looks at the media file only; "Subtitles only" always writes its file.
+- The assistant answers batches of the library's translation engine instead of handing back
+  a whole subtitle file (found by the builder check: a long video's file does not fit into
+  one tool call).
+- Any Chrome extension's origin is accepted; web origins are refused.
+
+## 11. Left to the builder
+
+The split into modules and their names; which standard-library server the bridge uses; the
+exact wording of the panel and of the instructions; polling intervals; the look of the panel
+within the sketch; how the icons are produced; caching of `GET /v1/videos`; the layout of the
+extension's files.
