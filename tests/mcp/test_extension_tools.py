@@ -19,6 +19,7 @@ from mcp import Client as MCPClient
 from mcp.types import CallToolResult
 
 from tests.helpers.downloads import FakeYouTube, read_movie
+from tests.helpers.fake_translator import FakeTranslator
 from tests.helpers.fake_transport import json_response
 from tests.helpers.youtube import VIDEO_ID, json3_payload
 from utmax import Client
@@ -313,6 +314,81 @@ def test_a_click_in_the_extension_ends_as_a_file_with_both_tracks(
     assert texts(path, turkish) == [f"LINE {i}" for i in range(150)]
 
 
+def test_pending_counts_the_jobs_that_wait_for_the_assistant(
+    extensions: list[Extension], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(mcp_server, "NEXT_WAIT", 5.0)
+    server, extension = serve(extensions, Client(transport=FakeYouTube()), tmp_path)
+
+    async def main() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        async with MCPClient(server, raise_exceptions=True) as client:
+            jobs = [
+                await bridge(extension, "POST", "/v1/jobs", {**TRANSLATED, "language": code})
+                for code in ("tr", "fr", "it")
+            ]
+            with anyio.fail_after(10):
+                while extension.board.assistant_jobs() < 3:
+                    await anyio.sleep(0.01)
+            first = output(await client.call_tool("extension_next", {"wait_seconds": 10}))
+            work = first["work"]
+            second = output(
+                await client.call_tool(
+                    "extension_deliver", {"work_id": work["work_id"], "items": upper(work)}
+                )
+            )
+            for job in jobs:
+                await bridge(extension, "POST", f"/v1/jobs/{job['id']}/cancel", {})
+            empty = output(await client.call_tool("extension_next", {"wait_seconds": 1}))
+            return first, second, empty
+
+    first, second, empty = anyio.run(main)
+
+    assert first["work"]["request"]["target_language"]["code"] == "tr"
+    assert first["pending"] == 2
+    assert second["work"]["request"]["target_language"]["code"] == "fr"
+    assert second["pending"] == 1
+    assert (empty["work"], empty["pending"]) == (None, 0)
+
+
+def test_a_job_from_the_bridge_is_translated_by_utmax_translator(
+    extensions: list[Extension], tmp_path: Path
+) -> None:
+    client = Client(transport=FakeYouTube())
+    made: list[FakeTranslator] = []
+
+    def shouting(request: dict[str, Any]) -> str:
+        items = [{"id": item["id"], "text": item["text"].upper()} for item in request["items"]]
+        return json.dumps({"items": items})
+
+    def translator() -> FakeTranslator:
+        made.append(FakeTranslator(shouting, name=MODEL))
+        return made[-1]
+
+    config = Config(download_dir=tmp_path, extension_port=0, translator=MODEL)
+    extension = build_extension(client, config, translator)
+    extensions.append(extension)
+    server = build_server(client, config, extension)
+    subtitles = {**TRANSLATED, "output": "subtitles"}
+
+    async def main() -> tuple[dict[str, Any], dict[str, Any]]:
+        async with MCPClient(server, raise_exceptions=True):
+            job = await bridge(extension, "POST", "/v1/jobs", subtitles)
+            return await wait_for_job(extension, job["id"]), await bridge(
+                extension, "GET", "/v1/status"
+            )
+
+    done, status = anyio.run(main)
+
+    assert done["state"] == "done", done
+    assert made
+    assert made[0].requests
+    text = Path(done["path"]).read_text(encoding="utf-8")
+    assert "WE'RE NO STRANGERS TO LOVE" in text
+    assert status["translation"]["mode"] == "server"
+    assert status["translation"]["model"] == MODEL
+    assert extension.desk.take(0.05) is None
+
+
 def test_a_wrong_answer_is_a_tool_error_and_can_be_corrected(
     extensions: list[Extension], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -481,3 +557,51 @@ def test_the_bridge_lives_as_long_as_the_session(
     assert not extension.bridge.serving
     with pytest.raises(ConnectionRefusedError):
         request(port, "GET", "/v1/status")
+
+
+def test_the_bridge_serves_until_the_last_session_ends(
+    extensions: list[Extension], tmp_path: Path
+) -> None:
+    server, extension = serve(extensions, Client(transport=FakeYouTube()), tmp_path)
+    assert extension.bridge is not None
+    served = extension.bridge
+
+    async def main() -> tuple[bool, bool, bool]:
+        async with MCPClient(server, raise_exceptions=True) as first:
+            await first.list_tools()
+            async with MCPClient(server, raise_exceptions=True) as second:
+                await second.list_tools()
+                both = served.serving
+            after_second = served.serving
+            status = await bridge(extension, "GET", "/v1/status")
+            assert status["name"] == "utmax"
+        return both, after_second, served.serving
+
+    both, after_second, after_first = anyio.run(main)
+
+    assert (both, after_second, after_first) == (True, True, False)
+
+
+def test_ending_the_session_ends_a_waiting_extension_next_at_once(
+    extensions: list[Extension], tmp_path: Path
+) -> None:
+    server, extension = serve(extensions, Client(transport=FakeYouTube()), tmp_path)
+
+    async def main() -> None:
+        async with (
+            MCPClient(server, raise_exceptions=True) as client,
+            anyio.create_task_group() as group,
+        ):
+            group.start_soon(client.call_tool, "extension_next", {"wait_seconds": 30})
+            with anyio.fail_after(5):
+                while not extension.desk.listening():
+                    await anyio.sleep(0.01)
+            group.cancel_scope.cancel()
+
+    anyio.run(main)
+
+    # The abandoned take on its worker thread returned when the session closed the desk.
+    deadline = time.monotonic() + 2
+    while extension.desk._waiting and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert extension.desk._waiting == 0

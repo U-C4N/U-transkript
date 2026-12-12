@@ -268,6 +268,26 @@ def test_listening_while_a_take_waits() -> None:
     assert call.result is None
 
 
+def test_closing_the_desk_ends_the_waiting_takes_until_it_opens_again() -> None:
+    desk = WorkDesk()
+    call = Call(lambda: desk.take(30.0))
+    wait_until(desk.listening)
+    started = time.monotonic()
+
+    desk.close()
+
+    call.join(1.0)
+    assert call.result is None
+    assert time.monotonic() - started < 1.0
+    assert desk.take(30.0) is None  # at once while closed
+    desk.open()
+    waiting = ask(translator(desk), "Hello")
+    work = desk.take(1.0)
+    assert work is not None
+    desk.answer(work.work_id, [{"id": 0, "text": "Merhaba"}])
+    waiting.join()
+
+
 def test_the_callbacks_report_taking_and_answering() -> None:
     desk = WorkDesk()
     taken: list[str] = []

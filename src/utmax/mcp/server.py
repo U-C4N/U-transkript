@@ -487,17 +487,21 @@ class Extension:
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     def start(self) -> None:
-        """Start the job board's threads, then the bridge (a taken port is retried)."""
+        """Open the desk, start the job board's threads, then the bridge (a taken port is
+        retried)."""
         if self.bridge is None:
             return
+        self.desk.open()
         self.board.start()
         self.bridge.start()
 
     def close(self) -> None:
-        """Stop the bridge, then cancel the jobs that are not finished and stop the threads;
-        blocks for a moment. ``start`` works again afterwards."""
+        """Stop the bridge, end the waiting ``extension_next`` calls, then cancel the jobs that
+        are not finished and stop the threads; blocks for a moment. ``start`` works again
+        afterwards."""
         if self.bridge is not None:
             self.bridge.close()
+        self.desk.close()
         self.board.close()
 
     def _enter(self) -> None:
@@ -743,6 +747,12 @@ def _add_extension_tools(
     )
     desk = served.desk
 
+    def out(work: Work | None, note: str | None = None) -> WorkOut:
+        """``work`` and how many more jobs wait for the assistant."""
+        excluding = None if work is None else work.job_id
+        pending = served.board.assistant_jobs(excluding=excluding)
+        return WorkOut(work=None if work is None else _work(work), pending=pending, note=note)
+
     @tool(serves)
     async def extension_next(
         wait_seconds: WaitArg = DEFAULT_WAIT, *, ctx: Context[Any, Any]
@@ -764,17 +774,13 @@ def _add_extension_tools(
         while True:
             remaining = wait_seconds - (anyio.current_time() - started)
             if remaining <= 0:
-                return WorkOut(
-                    work=None,
-                    pending=desk.pending(),
-                    note="No work came while this call waited; call extension_next again.",
-                )
+                return out(None, "No work came while this call waited; call extension_next again.")
             # A cancelled call leaves its thread waiting; work it takes is handed out again.
             work = await anyio.to_thread.run_sync(
                 desk.take, min(HEARTBEAT, remaining), abandon_on_cancel=True
             )
             if work is not None:
-                return WorkOut(work=_work(work), pending=desk.pending())
+                return out(work)
             waited = min(anyio.current_time() - started, float(wait_seconds))
             try:
                 await ctx.report_progress(
@@ -816,12 +822,8 @@ def _add_extension_tools(
             ) from gone
         work = await anyio.to_thread.run_sync(desk.take, NEXT_WAIT, abandon_on_cancel=True)
         if work is None:
-            return WorkOut(
-                work=None,
-                pending=desk.pending(),
-                note="No more work is ready; call extension_next again.",
-            )
-        return WorkOut(work=_work(work), pending=desk.pending())
+            return out(None, "No more work is ready; call extension_next again.")
+        return out(work)
 
 
 def _extension_ready(extension: Extension) -> None:

@@ -105,12 +105,14 @@ class WorkDesk:
         self._order = itertools.count()
         self._waiting = 0
         self._last_call: float | None = None
+        self._closed = False
 
     def take(self, timeout: float) -> Work | None:
         """The next piece of work, waiting up to ``timeout`` seconds for one; else ``None``.
 
         Work that was handed out earlier and is still unanswered comes first, so abandoned work
-        comes back; then the waiting work, in the order it arrived.
+        comes back; then the waiting work, in the order it arrived. While the desk is closed it
+        returns ``None`` at once.
         """
         deadline = time.monotonic() + max(timeout, 0.0)
         first_time = False
@@ -118,6 +120,8 @@ class WorkDesk:
             self._waiting += 1
             try:
                 while True:
+                    if self._closed:
+                        return None
                     entry, first_time = self._next()
                     if entry is not None:
                         entry.handed_at = self._clock()
@@ -167,6 +171,19 @@ class WorkDesk:
                 self._end(entry)
             finally:
                 self._last_call = self._clock()
+
+    def close(self) -> None:
+        """End every waiting :meth:`take` at once with ``None``, and every later one until
+        :meth:`open`; so a take that a cancelled tool call left behind does not keep the
+        process alive. Work on the desk stays."""
+        with self._changed:
+            self._closed = True
+            self._changed.notify_all()
+
+    def open(self) -> None:
+        """Hand out work again after :meth:`close`."""
+        with self._lock:
+            self._closed = False
 
     def pending(self) -> int:
         """How many pieces of work wait and were never handed out."""
