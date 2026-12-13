@@ -200,6 +200,17 @@ def test_the_panel_has_the_controls_of_the_design() -> None:
         assert re.search(r"https?://", text) is None, name
 
 
+def test_a_row_of_the_panel_cannot_grow_wider_than_the_panel() -> None:
+    css = (EXTENSION / "popup.css").read_text(encoding="utf-8")
+    row = re.search(r"^\.row \{(.*?)^\}", css, re.MULTILINE | re.DOTALL)
+    assert row is not None
+    columns = re.search(r"grid-template-columns:\s*([^;]+);", row.group(1))
+    assert columns is not None
+    # A bare 1fr is at least as wide as its content, so the longest name in the language list
+    # made the panel wider than its window.
+    assert columns.group(1) == "72px minmax(0, 1fr)"
+
+
 @pytest.mark.parametrize("lit", [True, False])
 @pytest.mark.parametrize("size", SIZES)
 def test_the_icons_are_what_the_script_draws(icons: ModuleType, lit: bool, size: int) -> None:

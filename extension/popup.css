@@ -118,7 +118,8 @@ h1 {
 
 .row {
   display: grid;
-  grid-template-columns: 72px 1fr;
+  /* minmax(0, ...): the column must not grow with the language list's longest name. */
+  grid-template-columns: 72px minmax(0, 1fr);
   align-items: start;
   margin: 6px 0;
 }
