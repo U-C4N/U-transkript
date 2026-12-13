@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>u-transcript max in 3D</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        background: #05070d;
+        color: #c9d4ec;
+        font: 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      }
+
+      body {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        gap: 18px;
+        min-height: 100vh;
+        padding: 24px 16px;
+        box-sizing: border-box;
+      }
+
+      nav {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 8px;
+      }
+
+      nav a {
+        padding: 4px 14px;
+        border: 1px solid #26314d;
+        border-radius: 999px;
+        color: inherit;
+        text-decoration: none;
+      }
+
+      nav a[aria-current="page"] {
+        border-color: #f9c513;
+        color: #f9c513;
+      }
+
+      #stage {
+        display: block;
+        max-width: 100%;
+        border-radius: 22px;
+        touch-action: none;
+      }
+
+      #note {
+        margin: 0;
+        max-width: 60ch;
+        color: #7f8db0;
+        text-align: center;
+      }
+
+      body.capture {
+        padding: 0;
+      }
+
+      body.capture nav,
+      body.capture #note {
+        display: none;
+      }
+    </style>
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "https://cdn.jsdelivr.net/npm/three@0.187.0/build/three.module.js",
+          "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.187.0/examples/jsm/"
+        }
+      }
+    </script>
+    <script type="module" src="src/main.js"></script>
+  </head>
+  <body>
+    <nav aria-label="Scenes">
+      <a href="?scene=hero">Banner</a>
+      <a href="?scene=extension">Chrome extension</a>
+      <a href="?scene=architecture">How it works</a>
+    </nav>
+    <canvas id="stage"></canvas>
+    <p id="note">
+      The pictures of u-transcript max's README, live. Move the pointer over the scene to look
+      around it.
+    </p>
+  </body>
+</html>

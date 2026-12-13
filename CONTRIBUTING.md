@@ -27,6 +27,10 @@ The Chrome extension in `extension/` is plain JavaScript with no packages and no
 so Node's built-in test runner is all it needs. Before a change to the panel is done, go
 through [docs/extension-checklist.md](docs/extension-checklist.md) in Chrome.
 
+The README's pictures are Three.js scenes, and one of them shows the panel. After a change to
+the panel or to the diagram under "How it works", render them again with
+`node docs/readme/render.mjs`; [docs/readme](docs/readme/README.md) says what that needs.
+
 Some tests need more:
 
 - **Live tests:** `uv run pytest -m live` talks to YouTube, and the translation tests run
