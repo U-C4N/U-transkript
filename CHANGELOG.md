@@ -61,6 +61,12 @@ or translated subtitles, through the MCP server your assistant already runs.
   track written by people in the target language is used without translating, and so is the
   video's own track when it is in the target language already, even auto-generated.
 
+### Changed
+
+- The README opens with a banner and shows the Chrome extension and how the parts fit
+  together as pictures. They are Three.js scenes in `docs/readme`, where
+  `node docs/readme/render.mjs` renders them again; the panel in them is the extension's own.
+
 ## 0.2.0 — not yet released
 
 The first beta: the newest AI models and Grok, translation inside the MCP server, quality

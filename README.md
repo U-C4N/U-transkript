@@ -1,11 +1,25 @@
-# u-transcript max
+<h1 align="center">
+  <img src="https://raw.githubusercontent.com/U-C4N/U-transkript/main/docs/readme/hero.webp" alt="u-transcript max" width="100%">
+</h1>
 
-[![PyPI](https://img.shields.io/pypi/v/u-transcript-max)](https://pypi.org/project/u-transcript-max/)
-[![Python](https://img.shields.io/pypi/pyversions/u-transcript-max)](https://pypi.org/project/u-transcript-max/)
-[![CI](https://github.com/U-C4N/U-transkript/actions/workflows/ci.yml/badge.svg)](https://github.com/U-C4N/U-transkript/actions/workflows/ci.yml)
+<p align="center">
+  <a href="https://pypi.org/project/u-transcript-max/"><img src="https://img.shields.io/pypi/v/u-transcript-max" alt="PyPI"></a>
+  <a href="https://pypi.org/project/u-transcript-max/"><img src="https://img.shields.io/pypi/pyversions/u-transcript-max" alt="Python"></a>
+  <a href="https://github.com/U-C4N/U-transkript/actions/workflows/ci.yml"><img src="https://github.com/U-C4N/U-transkript/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+</p>
 
-YouTube transcripts, AI translation and downloads for Python — with zero dependencies. Its MCP
-server lets Claude, Codex and other AI assistants use them too.
+<p align="center">
+  <b>YouTube transcripts, AI translation and downloads for Python — with zero dependencies.</b><br>
+  Its MCP server lets Claude, Codex and other AI assistants use them too.
+</p>
+
+<p align="center">
+  <a href="https://github.com/U-C4N/U-transkript#install">Install</a> ·
+  <a href="https://github.com/U-C4N/U-transkript#quickstart">Quickstart</a> ·
+  <a href="https://github.com/U-C4N/U-transkript#mcp-server">MCP server</a> ·
+  <a href="https://github.com/U-C4N/U-transkript#chrome-extension">Chrome extension</a> ·
+  <a href="https://github.com/U-C4N/U-transkript#how-it-works">How it works</a>
+</p>
 
 > **Beta.** 0.2 is settled enough to build on. Changes until 1.0 are listed in the
 > [CHANGELOG](https://github.com/U-C4N/U-transkript/blob/main/CHANGELOG.md); the design lives
@@ -191,6 +205,10 @@ The extension works on the YouTube video in the current tab:
 - it saves every translation as an `.srt` file, so when you open the video again you pick the
   translation in the panel and it shows at once.
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/U-C4N/U-transkript/main/docs/readme/extension.webp" alt="A video player with translated subtitles beside the extension's panel: its bulb is lit, four saved translations are listed, and each one that is picked shows its line on the player" width="100%">
+</p>
+
 It does none of the work itself: it is a remote control for the `utmax-mcp` that your AI
 assistant already runs, and a light bulb in its panel is lit while it is connected to it. So
 it needs no API key, and the files go to the same folder as the `download` tool's.
@@ -293,6 +311,13 @@ The library has no runtime dependencies: it talks to YouTube with the standard l
 writes `.mp4`, `.mov`, `.m4a`, `.mkv` and `.webm` files with its own muxers. The extras add
 only the AI providers' SDKs and the MCP SDK.
 
+<p align="center">
+  <img src="https://raw.githubusercontent.com/U-C4N/U-transkript/main/docs/readme/architecture.webp" alt="The parts of u-transcript max: the Chrome extension talks to utmax.mcp over HTTP on 127.0.0.1; the interfaces utmax, utmax.compat and utmax.mcp use the services, which use the pure core and the adapters" width="100%">
+</p>
+
+<details>
+<summary>The same as text</summary>
+
 ```
                                                     +------------------+
                                                     | Chrome extension |
@@ -319,6 +344,12 @@ only the AI providers' SDKs and the MCP SDK.
 |                                    |  |   grok openai openrouter     |
 +------------------------------------+  +------------------------------+
 ```
+
+</details>
+
+The pictures on this page are [Three.js](https://threejs.org/) scenes, and the panel in them
+is the extension's own. [docs/readme](https://github.com/U-C4N/U-transkript/tree/main/docs/readme) holds the scenes and the
+script that renders them.
 
 ## Legal
 
